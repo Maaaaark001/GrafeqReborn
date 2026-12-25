@@ -51,6 +51,19 @@ for expr in CASES:
             print("     " + proc.stderr.strip())
 print(f"{len(CASES) - failed}/{len(CASES)} syntax cases passed")
 
+# Depth limits must not be bypassed by flat associative chains: a long
+# x*x*x*... product is as deep as nested parentheses (1.0.1 fix).
+REJECT_CASES = [
+    "x*" * 400 + "x",
+    "x+" * 400 + "x",
+]
+for expr in REJECT_CASES:
+    proc = subprocess.run([EXE, "parse", expr], capture_output=True, text=True)
+    ok = proc.returncode != 0
+    print(("ok  " if ok else "FAIL") + "  reject " + expr[:16] + "...")
+    if not ok:
+        failed += 1
+
 # Semantics checks: a negative base has no real power except at isolated
 # rational exponents, so these relations must be *decided* (no uncertain
 # pixels left) instead of staying uncertain over the whole negative half.
