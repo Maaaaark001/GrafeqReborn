@@ -542,10 +542,16 @@ struct Renderer {
 
     // ---- progressive, breadth-first refinement ----
 
-    bool pixelSatisfies(const Box &b) {
-        bool undecided = false;
+    // Same leaf test the one-shot path uses.  `undecided` is true only when
+    // no sample could be decided either way; when every sample is proven
+    // false the pixel is false, not uncertain.  Reporting a decided-false
+    // leaf as uncertain is what turned the thin band around y = sin(x*y)
+    // into a permanent pink wedge at x = 1: the interval test on the pixel
+    // is conservative (y and sin(x*y) share the variable y), while the
+    // point samples are already decisive.
+    bool pixelSatisfies(const Box &b, bool &undecided) {
         double wx = 0.0, wy = 0.0;
-        return sampleLeaf(b, undecided, wx, wy);
+        return sampleLeafEscalated(b, undecided, wx, wy);
     }
 
     // Fraction of an n*n sub-sample grid inside a pixel that is definitely a
@@ -693,9 +699,10 @@ struct Renderer {
                 pixelRange(b, px0, px1, py0, py1);
                 const bool onePixel = isLeafBox(b, px0, px1, py0, py1);
                 if (onePixel) {
-                    if (pixelSatisfies(b))
+                    bool undecided = false;
+                    if (pixelSatisfies(b, undecided))
                         resolvedTrue.push_back(b);
-                    else
+                    else if (undecided)
                         resolvedUncertain.push_back(b);
                     continue;
                 }

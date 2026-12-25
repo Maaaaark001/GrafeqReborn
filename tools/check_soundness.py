@@ -105,6 +105,18 @@ def main():
         r = run(['parse', 'y=1e-999'])
         check(r.returncode == 1, '1e-999 rejected')
 
+        # 10. Preview refinement must not report pixels as uncertain when the
+        #     leaf samples are already decisively false.  y = sin(x*y) has a
+        #     dependent interval (y and sin(x*y) share y) near the cusp at
+        #     x = 1; the old progressive leaf treated every non-true leaf as
+        #     uncertain and left a permanent pink wedge there.
+        r = run(['progress', 'y = sin(x*y)', '-0.53196633', '2.8234769',
+                 '-1.3878545', '1.2965', '300', '200', '100'])
+        last = [ln for ln in r.stdout.splitlines() if ln.startswith('pass=')]
+        check(r.returncode == 0 and bool(last) and
+              'uncertain=0' in last[-1] and 'complete=1' in last[-1],
+              'preview leaf does not mark decided-false pixels uncertain')
+
     print('%d/%d soundness checks passed' % (passed, total))
     return 0 if passed == total else 1
 
