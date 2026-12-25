@@ -22,6 +22,15 @@ int gq_write_png_ex(const char *path, const unsigned char *rgba, int width,
                     int height);
 const char *gq_png_result_name(int result);
 
+/* Same, plus provenance: `count` UTF-8 key/value pairs are written as PNG
+   tEXt chunks (keyword, NUL, text), so an exported image carries the relation,
+   range, sampling and proof statistics that produced it.  Keywords must be
+   1..79 bytes and values non-empty; anything else is skipped.  Readers that
+   do not understand the chunks ignore them. */
+int gq_write_png_meta(const char *path, const unsigned char *rgba, int width,
+                      int height, const char *const *keys,
+                      const char *const *values, int count);
+
 #ifdef __cplusplus
 }
 #endif

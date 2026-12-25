@@ -11,6 +11,11 @@
 
 namespace {
 
+struct TextChunk {
+    const char *key;
+    const char *value;
+};
+
 void putBe32(std::vector<unsigned char> &out, std::uint32_t v) {
     out.push_back(static_cast<unsigned char>(v >> 24));
     out.push_back(static_cast<unsigned char>(v >> 16));
@@ -63,8 +68,9 @@ const char *gq_png_result_name(int result) {
     }
 }
 
-extern "C" int gq_write_png_ex(const char *path, const unsigned char *rgba,
-                               int width, int height) {
+static int writePngCore(const char *path, const unsigned char *rgba,
+                        int width, int height, const TextChunk *texts,
+                        int textCount) {
     if (!path || !rgba || width <= 0 || height <= 0)
         return GQ_PNG_INVALID_ARGUMENT;
     const std::size_t pixels = static_cast<std::size_t>(width) *
@@ -153,6 +159,20 @@ extern "C" int gq_write_png_ex(const char *path, const unsigned char *rgba,
     putBe32(phys, 3780);
     phys.push_back(1);                        // unit: metre
     addChunk(out, "pHYs", phys.data(), phys.size());
+    // Provenance: tEXt chunks keep the parameters that produced the image
+    // with the image.  They are pure metadata; any PNG reader ignores them.
+    for (int i = 0; i < textCount; ++i) {
+        const std::size_t klen = std::strlen(texts[i].key);
+        const std::size_t vlen = std::strlen(texts[i].value);
+        if (klen == 0 || klen > 79 || vlen == 0)
+            continue;
+        std::vector<unsigned char> text;
+        text.reserve(klen + 1 + vlen);
+        text.insert(text.end(), texts[i].key, texts[i].key + klen);
+        text.push_back(0);
+        text.insert(text.end(), texts[i].value, texts[i].value + vlen);
+        addChunk(out, "tEXt", text.data(), text.size());
+    }
     addChunk(out, "IDAT", compressed.data(), compressed.size());
     addChunk(out, "IEND", nullptr, 0);
 
@@ -162,6 +182,28 @@ extern "C" int gq_write_png_ex(const char *path, const unsigned char *rgba,
     const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
     std::fclose(f);
     return ok ? GQ_PNG_OK : GQ_PNG_WRITE_FAILED;
+}
+
+extern "C" int gq_write_png_ex(const char *path, const unsigned char *rgba,
+                               int width, int height) {
+    return writePngCore(path, rgba, width, height, nullptr, 0);
+}
+
+extern "C" int gq_write_png_meta(const char *path, const unsigned char *rgba,
+                                  int width, int height, const char *const *keys,
+                                  const char *const *values, int count) {
+    if (!path || !rgba || width <= 0 || height <= 0)
+        return GQ_PNG_INVALID_ARGUMENT;
+    std::vector<TextChunk> texts;
+    if (keys && values && count > 0) {
+        texts.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i)
+            if (keys[i] && values[i])
+                texts.push_back(TextChunk{keys[i], values[i]});
+    }
+    return writePngCore(path, rgba, width, height,
+                        texts.empty() ? nullptr : texts.data(),
+                        static_cast<int>(texts.size()));
 }
 
 extern "C" int gq_write_png(const char *path, const unsigned char *rgba,

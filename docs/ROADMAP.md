@@ -56,12 +56,18 @@ ten end-to-end checks, see README):
 - **P2-5** the JSON document is read through a versioned loader: unknown
   versions are rejected with a message instead of silently reinterpreted,
   and `tools/check_json.py` (CTest `check_json`) round-trips a document.
+ - **P3-4** every exported PNG carries provenance in `tEXt` chunks written
+   before `IDAT`: `Software`, `Source`, `Range`, `Size` and a `Comment` with
+   depth/aa/completeness/stop reason/pixel counts/evals/ms.  Both the CLI
+   renderers and the GUI headless export write them, and
+   `tools/check_png_meta.py` (CTest `check_png_meta`) verifies the chunk
+   order, every CRC and the tag values.
 
 Still open (not addressed in this round): **P1-6** whole-frame re-render on
 every edit, **P2-1** splitting
 `native/main.cpp`, **P2-2** unifying the three render front-ends, **P2-4**
 structured diagnostics in the GUI, and the **P3** product items
-(per-relation styling, provenance, animation, scriptable CLI).  The numeric
+(per-relation styling, animation, scriptable CLI).  The numeric
 gaps (gamma/root edge cases beyond the four fixed here, precision escalation
 for ill-conditioned boxes, exact gcd for real intervals) remain as described
 below.

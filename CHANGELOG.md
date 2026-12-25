@@ -46,6 +46,19 @@
 - New `tools/check_json.py` (CTest `check_json`) saves a document, reloads
   it and checks the relations, view and display settings survive.
 
+### Features
+
+- Every exported PNG (CLI `render`/`render-aa` and GUI headless export)
+- Every exported PNG (CLI `render`/`render-aa` and GUI headless export)
+  carries provenance as `tEXt` chunks written before `IDAT`: `Software`,
+  `Source` (the relation expressions), `Range`, `Size` and a `Comment` with
+  `depth`, `aa`, `complete`, `stop`, the true/partial/uncertain pixel counts,
+  `evals` and `ms`.  An image that travels without its document can still
+  be checked and reproduced.
+- New `tools/check_png_meta.py` (CTest `check_png_meta`) parses the chunk
+  stream, verifies every CRC and the chunk order, and asserts the tags for
+  both renderers and the GUI export.
+
 ### Fixed
 
 - The progressive renderer's statistics counters were plain `long long`s

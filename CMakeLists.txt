@@ -333,6 +333,7 @@ if(BUILD_TESTING)
     check_inverse_diamond
     check_rational_gcd
     check_soundness
+    check_png_meta
   )
   foreach(t IN LISTS GQ_CLI_TESTS)
     add_test(NAME ${t}

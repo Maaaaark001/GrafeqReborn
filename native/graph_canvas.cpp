@@ -892,7 +892,61 @@ bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,
         rgba[std::size_t(i) * 4 + 2] = bgra[std::size_t(i) * 4 + 0];
         rgba[std::size_t(i) * 4 + 3] = 255;
     }
-    if (!gq_write_png(path.c_str(), rgba.data(), width, height)) {
+    // Provenance: the file records what it is a picture of and how much the
+    // renderer actually proved, so an exported image can be checked later
+    // without the document it came from.
+    std::string source;
+    for (const RelationItem &rel : doc.relations) {
+        if (!rel.visible || rel.expression.empty())
+            continue;
+        if (!source.empty())
+            source += "; ";
+        source += rel.expression;
+    }
+    if (source.empty())
+        source = "(empty)";
+    std::string range;
+    {
+        char buf[320];
+        double vxmin = doc.xmin, vxmax = doc.xmax;
+        double vymin = doc.ymin, vymax = doc.ymax;
+        if (settings.useViewBox) {
+            viewBoxForCanvas(doc, width, height, vxmin, vxmax, vymin, vymax);
+        } else {
+            vxmin = settings.xmin;
+            vxmax = settings.xmax;
+            vymin = settings.ymin;
+            vymax = settings.ymax;
+        }
+        std::snprintf(buf, sizeof(buf), "[%.17g, %.17g] x [%.17g, %.17g]",
+                      vxmin, vxmax, vymin, vymax);
+        range = buf;
+    }
+    std::string sizeText;
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%dx%d", width, height);
+        sizeText = buf;
+    }
+    std::string comment = "unknown";
+    if (summary) {
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "depth=%d aa=%d complete=%d stop=%s true=%d partial=%d "
+                      "uncertain=%d evals=%llu ms=%.1f",
+                      summary->max_depth_reached, summary->antialias,
+                      summary->pixels_uncertain == 0 ? 1 : 0,
+                      gq_stop_reason_name(summary->stop_reason),
+                      summary->pixels_true, summary->pixels_partial,
+                      summary->pixels_uncertain, summary->eval_count,
+                      summary->ms);
+        comment = buf;
+    }
+    const char *keys[] = {"Software", "Source", "Range", "Size", "Comment"};
+    const char *values[] = {"GrafeqReborn", source.c_str(), range.c_str(),
+                            sizeText.c_str(), comment.c_str()};
+    if (gq_write_png_meta(path.c_str(), rgba.data(), width, height, keys,
+                          values, 5) != GQ_PNG_OK) {
         if (error) *error = "Could not write PNG";
         return false;
     }

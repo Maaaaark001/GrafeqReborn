@@ -45,6 +45,53 @@ int printProgress(const unsigned char *, int width, int height,
     return 1;
 }
 
+struct Provenance {
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    std::vector<const char *> keyPtrs;
+    std::vector<const char *> valuePtrs;
+    void add(const char *key, std::string value) {
+        keys.push_back(key);
+        values.push_back(std::move(value));
+    }
+    void finish() {
+        keyPtrs.reserve(keys.size());
+        valuePtrs.reserve(values.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            keyPtrs.push_back(keys[i].c_str());
+            valuePtrs.push_back(values[i].c_str());
+        }
+    }
+};
+
+int writePngWithProvenance(const char *path,
+                           const std::vector<unsigned char> &rgba,
+                           int width, int height, const char *source,
+                           double xmin, double xmax, double ymin, double ymax,
+                           const GqStats &stats) {
+    char buf[320];
+    Provenance p;
+    p.add("Software", "GrafeqReborn");
+    p.add("Source", source);
+    std::snprintf(buf, sizeof(buf), "[%.17g, %.17g] x [%.17g, %.17g]",
+                  xmin, xmax, ymin, ymax);
+    p.add("Range", buf);
+    std::snprintf(buf, sizeof(buf), "%dx%d", width, height);
+    p.add("Size", buf);
+    std::snprintf(buf, sizeof(buf),
+                  "depth=%d aa=%d complete=%d timed_out=%d stop=%s true=%d "
+                  "partial=%d uncertain=%d evals=%llu ms=%.1f",
+                  stats.max_depth_reached, stats.antialias, stats.complete,
+                  stats.timed_out, gq_stop_reason_name(stats.stop_reason),
+                  stats.pixels_true, stats.pixels_partial,
+                  stats.pixels_uncertain, stats.eval_count, stats.time_ms);
+    p.add("Comment", buf);
+    p.finish();
+    return gq_write_png_meta(path, rgba.data(), width, height,
+                             p.keyPtrs.data(), p.valuePtrs.data(),
+                             int(p.keyPtrs.size()));
+}
+
 } // namespace
 
 int runCli(int argc, char **argv) {
@@ -209,7 +256,7 @@ int runCli(int argc, char **argv) {
         }
         std::vector<unsigned char> rgba(size_t(width) * size_t(height) * 4, 0);
         GqStats stats{};
-    stats.struct_size = int(sizeof(stats));
+        stats.struct_size = int(sizeof(stats));
         if (!gq_render_ex(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
                           depth, aa, rgba.data(), int(rgba.size()),
                           errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)),
@@ -226,7 +273,8 @@ int runCli(int argc, char **argv) {
             out[i + 1] = ink;
             out[i + 2] = ink;
         }
-        if (!gq_write_png(argv[3], out.data(), width, height)) {
+        if (writePngWithProvenance(argv[3], out, width, height, source,
+                                   xmin, xmax, ymin, ymax, stats) != GQ_PNG_OK) {
             std::cerr << "could not write PNG\n";
             return 1;
         }
@@ -274,7 +322,7 @@ int runCli(int argc, char **argv) {
         }
         std::vector<unsigned char> mask(size_t(width) * size_t(height) * 4, 0);
         GqStats stats{};
-    stats.struct_size = int(sizeof(stats));
+        stats.struct_size = int(sizeof(stats));
         if (!gq_render(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
                        mask.data(), int(mask.size()),
                        errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)), &stats)) {
@@ -292,7 +340,8 @@ int runCli(int argc, char **argv) {
                 rgba[i] = 255; rgba[i + 1] = 255; rgba[i + 2] = 255;
             }
         }
-        if (!gq_write_png(argv[3], rgba.data(), width, height)) {
+        if (writePngWithProvenance(argv[3], rgba, width, height, source,
+                                   xmin, xmax, ymin, ymax, stats) != GQ_PNG_OK) {
             std::cerr << "could not write PNG\n";
             return 1;
         }
