@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — 2026-12-26
+
+First public release.
 
 ### Performance
 
@@ -24,11 +26,6 @@
   wide printf used `%s` where this UCRT wants `%ls`).
 - Draft/Normal keep the 4 s interactive budget; High/Complete run until the
   target is reached or the view changes.
-
-## 1.0.0 — 2026-12-26
-
-
-First public release.
 
 ### Features
 
