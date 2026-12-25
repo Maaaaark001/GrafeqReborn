@@ -348,6 +348,16 @@ std::thread worker;
 bool workerStarted = false;
 bool workerStop = false;
 
+// GPU previews run on their own worker.  They used to sit in the same FIFO
+// ahead of the rigorous jobs, so enabling the preview delayed the exact
+// render by its whole duration and could never overlap it.
+std::mutex previewMutex;
+std::condition_variable previewCv;
+std::deque<RenderTask> previewTasks;
+std::thread previewWorker;
+bool previewWorkerStarted = false;
+bool previewWorkerStop = false;
+
 // Progress frames are coalesced per (generation, layer): only the newest
 // frame is kept, and one posted notification drains the mailbox.  A 4K
 // progressive render used to post a full RGBA copy per quadtree level per
@@ -390,6 +400,7 @@ void queueFrame(HWND hwnd, RenderOutput *out) {
 void drainFrames();
 void handleRenderOutput(RenderOutput *out);
 void renderWorkerLoop();
+void previewWorkerLoop();
 
 void gpuPreviewThread(GpuPreviewBatch *batch) {
     for (const GpuPreviewBatch::Item &item : batch->items) {
@@ -544,27 +555,7 @@ void startRender() {
     }
     {
         std::vector<RenderTask> batch;
-        batch.reserve(visible.size() * 2);
-        if (g.doc.gpuPreview) {
-            auto gpu = std::make_shared<GpuPreviewBatch>();
-            gpu->hwnd = g.hwnd;
-            gpu->generation = gen;
-            gpu->width = width;
-            gpu->height = height;
-            viewBoxForCanvas(g.doc, width, height,
-                             gpu->xmin, gpu->xmax, gpu->ymin, gpu->ymax);
-            for (std::size_t slot = 0; slot < visible.size(); ++slot) {
-                GpuPreviewBatch::Item item;
-                item.layerIndex = int(slot);
-                item.expression = g.doc.relations[std::size_t(visible[slot])].expression;
-                item.color = g.doc.relations[std::size_t(visible[slot])].color;
-                gpu->items.push_back(std::move(item));
-            }
-            RenderTask task;
-            task.gpu = true;
-            task.gpuBatch = std::move(gpu);
-            batch.push_back(std::move(task));
-        }
+        batch.reserve(visible.size());
         for (std::size_t slot = 0; slot < visible.size(); ++slot) {
             auto job = std::make_shared<ProgressJob>();
             job->hwnd = g.hwnd;
@@ -591,6 +582,38 @@ void startRender() {
             worker = std::thread(renderWorkerLoop);
         }
         taskCv.notify_all();
+    }
+    if (g.doc.gpuPreview) {
+        auto gpu = std::make_shared<GpuPreviewBatch>();
+        gpu->hwnd = g.hwnd;
+        gpu->generation = gen;
+        gpu->width = width;
+        gpu->height = height;
+        viewBoxForCanvas(g.doc, width, height,
+                         gpu->xmin, gpu->xmax, gpu->ymin, gpu->ymax);
+        for (std::size_t slot = 0; slot < visible.size(); ++slot) {
+            GpuPreviewBatch::Item item;
+            item.layerIndex = int(slot);
+            item.expression = g.doc.relations[std::size_t(visible[slot])].expression;
+            item.color = g.doc.relations[std::size_t(visible[slot])].color;
+            gpu->items.push_back(std::move(item));
+        }
+        RenderTask task;
+        task.gpu = true;
+        task.gpuBatch = std::move(gpu);
+        {
+            std::lock_guard<std::mutex> lk(previewMutex);
+            // Previews for superseded renders are useless; drop them so the
+            // fresh batch starts immediately.
+            previewTasks.clear();
+            previewTasks.push_back(std::move(task));
+        }
+        if (!previewWorkerStarted) {
+            previewWorkerStarted = true;
+            previewWorkerStop = false;
+            previewWorker = std::thread(previewWorkerLoop);
+        }
+        previewCv.notify_all();
     }
 }
 
@@ -643,6 +666,24 @@ void renderWorkerLoop() {
     }
 }
 
+void previewWorkerLoop() {
+    for (;;) {
+        RenderTask task;
+        {
+            std::unique_lock<std::mutex> lk(previewMutex);
+            previewCv.wait(lk, [] { return previewWorkerStop || !previewTasks.empty(); });
+            if (previewWorkerStop)
+                return;
+            task = std::move(previewTasks.front());
+            previewTasks.pop_front();
+        }
+        if (previewWorkerStop)
+            return;
+        if (task.gpu && task.gpuBatch)
+            gpuPreviewThread(task.gpuBatch.get());
+    }
+}
+
 void drainFrames() {
     for (;;) {
         RenderOutput *out = nullptr;
@@ -662,6 +703,14 @@ void drainFrames() {
 }
 
 void stopRenderWorker() {
+    {
+        std::lock_guard<std::mutex> lk(previewMutex);
+        previewWorkerStop = true;
+        previewTasks.clear();
+    }
+    previewCv.notify_all();
+    if (previewWorker.joinable())
+        previewWorker.join();
     {
         std::lock_guard<std::mutex> lk(taskMutex);
         workerStop = true;
@@ -2292,20 +2341,30 @@ void handleRenderOutput(RenderOutput *out) {
             if (out->layerIndex >= 0 && out->layerIndex < int(g.canvas.layers.size()) &&
                 !out->layers.empty()) {
                 const std::size_t slot = std::size_t(out->layerIndex);
-                // The rigorous frame is always displayed, so the image and
-                // the status line advance together, pass by pass.  The GPU
-                // preview is only the placeholder shown before the first
-                // rigorous frame arrives.
-                g.canvas.layers[slot] = std::move(out->layers[0]);
+                const long long totalPixels = 1LL * out->width * out->height;
+                const bool informative =
+                    out->truePixels > 0 || out->partialPixels > 0 ||
+                    (totalPixels > 0 && out->uncertainPixels < totalPixels);
+                // The rigorous frame replaces the preview as soon as it has
+                // something to show; the image and the status line then
+                // advance together, pass by pass.  A rigorous pass that
+                // resolved nothing yet would only blank the preview, so keep
+                // the preview up while the counts keep moving.
+                const bool keepPreview =
+                    slot < g.previewShowing.size() && g.previewShowing[slot] &&
+                    !informative;
+                if (!keepPreview) {
+                    g.canvas.layers[slot] = std::move(out->layers[0]);
+                    if (slot < g.previewShowing.size())
+                        g.previewShowing[slot] = 0;
+                    if (slot < g.rigorousShown.size())
+                        g.rigorousShown[slot] = 1;
+                    g.canvas.invalidate();
+                }
                 if (slot < g.layerUncertain.size())
                     g.layerUncertain[slot] = out->uncertainPixels;
                 if (slot < g.layerTotal.size())
                     g.layerTotal[slot] = out->width * out->height;
-                if (slot < g.previewShowing.size())
-                    g.previewShowing[slot] = 0;
-                if (slot < g.rigorousShown.size())
-                    g.rigorousShown[slot] = 1;
-                g.canvas.invalidate();
             }
             if (out->final && out->layerIndex >= 0 &&
                 out->layerIndex < int(g.layerFinal.size()))

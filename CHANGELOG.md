@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- The GPU preview now runs on its own worker thread, in parallel with the
+  rigorous renderer, instead of being queued before it.  Enabling the preview
+  no longer delays the first exact pass; the first rigorous frame still
+  replaces the preview as before.
+
+### Features
+
+- `examples/gpu-preview.gqjson`: five oscillatory relations that make the
+  preview visible (preview on screen at 0.5 s while the rigorous figure is
+  19 %, exact image at 100 % a few seconds later), with before/after
+  screenshots in the README.
+
 ## 1.0.0 — 2026-12-26
 
 First public release.

@@ -1,0 +1,24 @@
+{
+    "format": "gqjson",
+    "version": 1,
+    "view": {
+        "xmin": -8.0,
+        "xmax": 8.0,
+        "ymin": -3.0,
+        "ymax": 3.0
+    },
+    "display": {
+        "grid": false,
+        "axes": true,
+        "ticks": true,
+        "uncertain": true,
+        "background": "#ffffff"
+    },
+    "relations": [
+        { "expression": "y = sin(10/x)", "color": "#2563eb", "visible": true },
+        { "expression": "y = cos(10/x)", "color": "#db2777", "visible": true },
+        { "expression": "y = tan(10/x)", "color": "#dc2626", "visible": true },
+        { "expression": "y = sin(10/x) * x", "color": "#7c3aed", "visible": true },
+        { "expression": "y = sin(10/x) / (1 + x*x)", "color": "#16a34a", "visible": true }
+    ]
+}

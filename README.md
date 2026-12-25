@@ -43,11 +43,16 @@ arithmetic proof that the box it covers belongs to the solution set.
   the measured covered fraction of each pixel, A4/Letter page setup, and a
   headless export mode for build scripts.
 - **Fast preview.**  A Direct3D 11 preview path keeps the interactive canvas
-  responsive.  It is point-sampled, not a proof: while it is on screen the
-  status line says *approximate preview* and the percentage beside it is still
-  the rigorous interval figure; the first rigorous pass replaces the preview,
-  and the image then refines pass by pass with that figure.  Export always
-  uses the exact engine.  The exact engine itself is fast: a double-precision
+  responsive.  It runs on its own worker thread, in parallel with the exact
+  renderer, so it never delays the rigorous passes; it is point-sampled, not a
+  proof: while it is on screen the status line says *approximate preview* and
+  the percentage beside it is still the rigorous interval figure; the first
+  rigorous frame replaces the preview, and the image then refines pass by pass
+  with that figure.  Export always uses the exact engine.  Open
+  `examples/gpu-preview.gqjson` to see it: five oscillatory relations where the
+  preview is on screen half a second after opening (rigorous 19 %) and the
+  exact image reaches 100 % a few seconds later.  The exact engine itself is
+  fast: a double-precision
   interval pre-pass with a mean-value refinement decides most boxes before
   Arb, constant folding drops tautological parameter definitions, and the
   progressive frontier is split across cores.  The 1.4 M-pixel "Sum of 10"
@@ -59,6 +64,13 @@ Progressive refinement of `y = sin(1/x)` and `y = sin(x*y) < 0.4` in flight:
 the dashed strokes are the boxes the interval test has not decided yet.
 
 ![Progressive refinement, still running](docs/img/progressive.png)
+
+`examples/gpu-preview.gqjson`: the GPU preview is on screen while the rigorous
+render is still at 19 %, then the exact image reaches 100 %.
+
+| GPU preview (approximate) | Exact result |
+|---|---|
+| ![GPU preview](docs/img/gpu-preview.png) | ![Rigorous result](docs/img/gpu-preview-rigorous.png) |
 
 | | |
 |---|---|
@@ -282,9 +294,11 @@ the DLL build.
   `native/gqs_export.cpp`。
 - **导出与打印。** PNG 导出支持 `1x`–`4x` 超采样，每个像素的 alpha 是实测覆盖率；
   支持 A4/Letter 页面设置，以及供构建脚本使用的无窗口导出模式。
-- **快速预览。** Direct3D 11 预览路径保证交互流畅。它是点采样而不是证明：预览显示在画布上时，
-  状态栏会标明「approximate preview」，旁边的百分比始终是区间引擎的严格结果；第一帧严格结果
-  会替换预览，之后图像和百分比逐遍一起细化。导出始终只走精确引擎。
+- **快速预览。** Direct3D 11 预览路径保证交互流畅。它运行在独立的工作线程上，与精确渲染器并行，
+  不会拖慢严格判定；它是点采样而不是证明：预览显示在画布上时，状态栏会标明「approximate
+  preview」，旁边的百分比始终是区间引擎的严格结果；第一帧严格结果会替换预览，之后图像和百分比
+  逐遍一起细化。导出始终只走精确引擎。打开 `examples/gpu-preview.gqjson` 可以看到效果：
+  五条振荡关系在打开半秒后显示预览（严格结果 19%），几秒后精确图像到达 100%。
   精确引擎本身也很快：双精度区间预判配合中值形式细化，在交给 Arb 之前就判掉大部分盒子；
   常量折叠去掉恒真的参数定义；渐进前沿按核并行。140 万像素的 “Sum of 10” 示例约 1 秒
   即可判定到 100%。
@@ -294,6 +308,12 @@ the DLL build.
 `y = sin(1/x)` 与 `y = sin(x*y) < 0.4` 的渐进细化过程：虚线笔画是区间检验还没判定的盒子。
 
 ![渐进细化进行中](docs/img/progressive.png)
+
+`examples/gpu-preview.gqjson`：严格渲染还在 19% 时画布上已经是 GPU 预览，随后精确图像到达 100%。
+
+| GPU 预览（近似） | 精确结果 |
+|---|---|
+| ![GPU 预览](docs/img/gpu-preview.png) | ![严格结果](docs/img/gpu-preview-rigorous.png) |
 
 | | |
 |---|---|
