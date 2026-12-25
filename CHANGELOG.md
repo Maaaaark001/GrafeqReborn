@@ -57,6 +57,23 @@
 - New `tools/check_json.py` (CTest `check_json`) saves a document, reloads
   it and checks the relations, view and display settings survive.
 
+### Error reporting
+
+- A failed render or export now says *why* in a machine-readable way:
+  `renderGraphBgra()`/`exportGraphPng()` fill a `RenderError` (`code` is a
+  `GqError`, `message` the renderer's sentence), so the CLI
+  `--export-report` writes `error <reason>: <detail>` (`<reason>` is the
+  `gq_strerror()` name), stderr prints the same, the GUI export/print
+  dialogs append `[<reason>]` and a failed progressive render appends the
+  code to its message.  The PNG writer's failure is named through
+  `gq_png_result_name()`, and `gq_strerror()` has text for `GQ_ERR_IO`.
+  `tools/check_export_errors.py` (CTest `check_export_errors`) covers a
+  valid export, an unwritable destination, a degenerate range, and that a
+  failed export leaves no half-written PNG and no damaged previous file.
+  `gqcli` names the reason too: render failures append `[<reason>]` to the
+  message and PNG write failures name the writer result
+  (`could not write PNG: <gq_png_result_name>`), in text and `--json`.
+
 ### Features
 
 - Every exported PNG (CLI `render`/`render-aa` and GUI headless export)

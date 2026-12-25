@@ -120,6 +120,7 @@ const char *gq_strerror(int code) {
     case GQ_ERR_RENDER: return "rendering failed";
     case GQ_ERR_OUTPUT_TOO_SMALL: return "output buffer too small";
     case GQ_ERR_UNSUPPORTED: return "feature not available on this machine";
+    case GQ_ERR_IO: return "could not access the file";
     }
     return "unknown error";
 }

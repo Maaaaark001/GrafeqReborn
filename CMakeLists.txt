@@ -349,6 +349,7 @@ if(BUILD_TESTING)
     check_polar
     check_gqs
     check_json
+    check_export_errors
   )
   foreach(t IN LISTS GQ_GUI_TESTS)
     add_test(NAME ${t}

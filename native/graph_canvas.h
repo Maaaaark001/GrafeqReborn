@@ -36,6 +36,18 @@ private:
 };
 
 bool registerGraphCanvasClass(HINSTANCE instance);
+// Why a render or export failed: `code` is a GqError value, so a caller can
+// branch on the reason (gq_strerror() names it) instead of matching text;
+// `message` is the sentence the renderer produced.
+struct RenderError {
+    int code = 0;
+    std::string message;
+    bool empty() const { return code == 0 && message.empty(); }
+    void set(int value, std::string text) {
+        code = value;
+        message = std::move(text);
+    }
+};
 // Explicit export/render settings: world box, pixel size, time budget and
 // refinement depth (precision).  useViewBox keeps the document's current view
 // (including the polar wedge fitting) instead of xmin..ymax verbatim.
@@ -80,15 +92,15 @@ struct RenderSummary {
 };
 
 bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,
-                    const std::string &path, std::string *error,
+                    const std::string &path, RenderError *error,
                     RenderSummary *summary = nullptr);
 bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
-                     std::vector<unsigned char> &bgra, std::string *error,
+                     std::vector<unsigned char> &bgra, RenderError *error,
                      RenderSummary *summary = nullptr);
 bool exportGraphPng(const GraphDoc &doc, const std::string &path,
-                    int width, int height, int timeoutMs, std::string *error);
+                    int width, int height, int timeoutMs, RenderError *error);
 bool renderGraphBgra(const GraphDoc &doc, int width, int height, int timeoutMs,
-                     std::vector<unsigned char> &bgra, std::string *error);
+                     std::vector<unsigned char> &bgra, RenderError *error);
 // World-coordinate box that the renderer must use for a canvas of this size.
 // Cartesian views return doc.xmin..ymax directly; Polar views return the
 // x/y box induced by fitting the current r/theta wedge into the canvas.

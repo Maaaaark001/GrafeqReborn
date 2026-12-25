@@ -783,12 +783,12 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
-                     std::vector<unsigned char> &bgra, std::string *error,
+                     std::vector<unsigned char> &bgra, RenderError *error,
                      RenderSummary *summary) {
     const int width = settings.width;
     const int height = settings.height;
     if (width <= 0 || height <= 0) {
-        if (error) *error = "Invalid image size";
+        if (error) error->set(GQ_ERR_INVALID_ARGUMENT, "Invalid image size");
         return false;
     }
     std::vector<Layer> layers;
@@ -798,7 +798,7 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
         viewBoxForCanvas(doc, width, height, vxmin, vxmax, vymin, vymax);
     } else {
         if (!(settings.xmax > settings.xmin) || !(settings.ymax > settings.ymin)) {
-            if (error) *error = "Invalid export range";
+            if (error) error->set(GQ_ERR_INVALID_ARGUMENT, "Invalid export range");
             return false;
         }
         vxmin = settings.xmin;
@@ -833,11 +833,15 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
                            layer.rgba.data(), int(layer.rgba.size()),
                            err, int(sizeof(err)), type, int(sizeof(type)), &stats);
         if (!ok) {
-            if (error) *error = err;
+            if (error) {
+                const int code = gq_last_error();
+                error->set(code != GQ_OK ? code : GQ_ERR_RENDER,
+                           err[0] ? std::string(err) : std::string("Render failed"));
+            }
             return false;
         }
         if (settings.cancelled && stats.stop_reason == GQ_STOP_CANCELLED) {
-            if (error) *error = "Export cancelled";
+            if (error) error->set(GQ_ERR_RENDER, "Export cancelled");
             return false;
         }
         layers.push_back(std::move(layer));
@@ -870,7 +874,7 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
         *summary = totals;
     Dib d;
     if (!createOffscreenDib(width, height, d)) {
-        if (error) *error = "Could not allocate image buffer";
+        if (error) error->set(GQ_ERR_RENDER, "Could not allocate image buffer");
         return false;
     }
     fillBackground(static_cast<unsigned char *>(d.bits), width, height, doc.background);
@@ -883,7 +887,7 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
 }
 
 bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,
-                    const std::string &path, std::string *error,
+                    const std::string &path, RenderError *error,
                     RenderSummary *summary) {
     const int width = settings.width;
     const int height = settings.height;
@@ -950,16 +954,19 @@ bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,
     const char *keys[] = {"Software", "Source", "Range", "Size", "Comment"};
     const char *values[] = {"GrafeqReborn", source.c_str(), range.c_str(),
                             sizeText.c_str(), comment.c_str()};
-    if (gq_write_png_meta(path.c_str(), rgba.data(), width, height, keys,
-                          values, 5) != GQ_PNG_OK) {
-        if (error) *error = "Could not write PNG";
+    const int pngResult = gq_write_png_meta(path.c_str(), rgba.data(), width, height,
+                                            keys, values, 5);
+    if (pngResult != GQ_PNG_OK) {
+        if (error)
+            error->set(GQ_ERR_IO, std::string("Could not write PNG (") +
+                                   gq_png_result_name(pngResult) + ")");
         return false;
     }
     return true;
 }
 
 bool renderGraphBgra(const GraphDoc &doc, int width, int height, int timeoutMs,
-                     std::vector<unsigned char> &bgra, std::string *error) {
+                     std::vector<unsigned char> &bgra, RenderError *error) {
     RenderSettings settings;
     settings.useViewBox = true;
     settings.width = width;
@@ -969,7 +976,7 @@ bool renderGraphBgra(const GraphDoc &doc, int width, int height, int timeoutMs,
 }
 
 bool exportGraphPng(const GraphDoc &doc, const std::string &path,
-                    int width, int height, int timeoutMs, std::string *error) {
+                    int width, int height, int timeoutMs, RenderError *error) {
     RenderSettings settings;
     settings.useViewBox = true;
     settings.width = width;

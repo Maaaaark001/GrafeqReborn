@@ -160,6 +160,15 @@ int fail(bool json, const std::string &msg, int code = 1) {
         std::cerr << msg << "\n";
     return code;
 }
+// Name the failure's reason alongside the sentence, the way the GUI export
+// report does: "message [reason]".  Must be called while gq_last_error()
+// still holds the failing call's code.
+std::string withReason(const std::string &msg) {
+    const int code = gq_last_error();
+    if (code == GQ_OK)
+        return msg;
+    return msg + " [" + gq_strerror(code) + "]";
+}
 
 } // namespace
 
@@ -292,8 +301,11 @@ int runCli(int argc, char **argv) {
                 rgba[i * 4] = 90; rgba[i * 4 + 1] = 120; rgba[i * 4 + 2] = 160;
             }
         }
-        if (!gq_write_png(argv[3], rgba.data(), res.width, res.height)) {
-            return fail(json, "could not write PNG");
+        const int pngResult =
+            gq_write_png_ex(argv[3], rgba.data(), res.width, res.height);
+        if (pngResult != GQ_PNG_OK) {
+            return fail(json, std::string("could not write PNG: ") +
+                                 gq_png_result_name(pngResult));
         }
         std::cout << "ok gpu true=" << res.pixels_true
                   << " uncertain=" << res.pixels_uncertain
@@ -352,7 +364,7 @@ int runCli(int argc, char **argv) {
                           depth, aa, rgba.data(), int(rgba.size()),
                           errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)),
                           &stats)) {
-            return fail(json, std::string("render error: ") + errBuf);
+            return fail(json, withReason(std::string("render error: ") + errBuf));
         }
         // Ink coverage on white: the alpha channel is the measured fraction of
         // the pixel that is inside the relation.
@@ -363,9 +375,12 @@ int runCli(int argc, char **argv) {
             out[i + 1] = ink;
             out[i + 2] = ink;
         }
-        if (writePngWithProvenance(argv[3], out, width, height, source,
-                                   xmin, xmax, ymin, ymax, stats) != GQ_PNG_OK) {
-            return fail(json, "could not write PNG");
+        const int pngResult = writePngWithProvenance(argv[3], out, width, height,
+                                                     source, xmin, xmax, ymin,
+                                                     ymax, stats);
+        if (pngResult != GQ_PNG_OK) {
+            return fail(json, std::string("could not write PNG: ") +
+                                 gq_png_result_name(pngResult));
         }
         if (!alphaRaw.empty()) {
             std::vector<unsigned char> alpha(size_t(width) * size_t(height));
@@ -419,7 +434,7 @@ int runCli(int argc, char **argv) {
         if (!gq_render(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
                        mask.data(), int(mask.size()),
                        errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)), &stats)) {
-            return fail(json, std::string("render error: ") + errBuf);
+            return fail(json, withReason(std::string("render error: ") + errBuf));
         }
         std::vector<unsigned char> rgba(size_t(width) * size_t(height) * 4, 255);
         for (size_t i = 0; i < mask.size(); i += 4) {
@@ -432,9 +447,12 @@ int runCli(int argc, char **argv) {
                 rgba[i] = 255; rgba[i + 1] = 255; rgba[i + 2] = 255;
             }
         }
-        if (writePngWithProvenance(argv[3], rgba, width, height, source,
-                                   xmin, xmax, ymin, ymax, stats) != GQ_PNG_OK) {
-            return fail(json, "could not write PNG");
+        const int pngResult = writePngWithProvenance(argv[3], rgba, width, height,
+                                                     source, xmin, xmax, ymin,
+                                                     ymax, stats);
+        if (pngResult != GQ_PNG_OK) {
+            return fail(json, std::string("could not write PNG: ") +
+                                 gq_png_result_name(pngResult));
         }
         if (json) {
             std::cout << statsJson(typeBuf, stats, width, height, xmin, xmax,

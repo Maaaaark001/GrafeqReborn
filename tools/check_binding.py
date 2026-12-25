@@ -146,6 +146,18 @@ except Exception:
 passed += check(r.returncode != 0 and e.get("ok") is False and "error" in e,
                 "gqcli --json reports errors as JSON")
 total += 1
+out = Path(tempfile.gettempdir()) / f"gq_bind_no_such_dir_{os.getpid()}" / "x.png"
+r = subprocess.run([CLI, "render", "x+y>0", str(out), "0", "1", "0", "1",
+                    "10", "10", "1000", "--json"],
+                   capture_output=True, text=True, timeout=30)
+try:
+    e = json.loads(r.stdout)
+except Exception:
+    e = {}
+passed += check(r.returncode != 0 and e.get("ok") is False and
+                "could not write PNG:" in e.get("error", ""),
+                "gqcli names why a PNG write failed")
+total += 1
 r = subprocess.run([CLI, "progress", "x+y>0", "0", "1", "0", "1", "40", "40",
                     "50", "--json"],
                    capture_output=True, text=True, timeout=30)

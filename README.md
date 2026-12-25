@@ -169,6 +169,10 @@ png 1400x1000 aa=2 depth=12 true=981648 partial=4285 uncertain=0 stop=frontier e
 
 `stop=` says *why* the render stopped: `frontier exhausted` (everything decided),
 `depth cap`, `sub-pixel limit`, `timeout`, or `cancelled`.
+A failed export writes `error <reason>: <detail>` instead of a `png ...` line
+(`<reason>` is the `GqError` name from `gq_strerror()`), prints the same to
+stderr, exits non-zero and leaves no PNG behind; a previous PNG at the target
+path is never damaged by a failed export.
 
 `gqcli.exe` is the smaller front end:
 
@@ -186,7 +190,9 @@ gqcli render  "y=sin(x)^2" out.png -2 2 -2 2 300 300 5000 --bind compat
 `--json` prints one object on stdout (`ok`, `out`, `w`, `h`, `true`,
 `partial`, `false`, `uncertain`, `evals`, `ms`, `stop`, `depth`, `aa`,
 `binding`, `bindingNormal`, `pixels`, `bytes`, `complete`, `timedOut`), and
-a failure as `{"ok":false,"error":...}`.  `--bind normal|compat` pins the
+a failure as `{"ok":false,"error":...}`, where the message also names the
+reason (`[<reason>]` for a render failure, the writer result for a PNG).
+`--bind normal|compat` pins the
 relation-binding mode for one run, so a script does not have to set
 `GQ_BINDING_MODE`; both flags work on `render`, `render-aa` and `progress`.
 
@@ -436,6 +442,9 @@ png 1400x1000 aa=2 depth=12 true=981648 partial=4285 uncertain=0 stop=frontier e
 
 `stop=` 说明渲染为什么停下：`frontier exhausted`（全部判定）、`depth cap`、
 `sub-pixel limit`、`timeout`、`cancelled`。
+导出失败时写的是 `error <reason>: <detail>` 而不是 `png ...` 行
+（`<reason>` 是 `gq_strerror()` 的 `GqError` 名称），stderr 打印同样的内容，
+退出码非零且不留下半成品 PNG；目标路径上原有的 PNG 不会被失败的导出破坏。
 
 `gqcli.exe` 是精简前端：
 
@@ -453,7 +462,8 @@ gqcli render  "y=sin(x)^2" out.png -2 2 -2 2 300 300 5000 --bind compat
 `--json` 在 stdout 打印一个对象（`ok`、`out`、`w`、`h`、`true`、`partial`、
 `false`、`uncertain`、`evals`、`ms`、`stop`、`depth`、`aa`、`binding`、
 `bindingNormal`、`pixels`、`bytes`、`complete`、`timedOut`），失败时打印
-`{"ok":false,"error":...}`。`--bind normal|compat` 为单次运行固定关系绑定
+`{"ok":false,"error":...}`，错误信息里同样带原因（渲染失败为
+`[<reason>]`，PNG 写出失败为写出器结果名）。`--bind normal|compat` 为单次运行固定关系绑定
 模式，脚本不必再设置 `GQ_BINDING_MODE`；两个开关对 `render`、`render-aa`、
 `progress` 都有效。
 

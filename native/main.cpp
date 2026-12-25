@@ -134,6 +134,7 @@ AppState g;
 struct ExportDone {
     std::wstring path;
     std::string error;
+    int errorCode = 0;
     RenderSummary summary;
     int requestedAA = 0;
 };
@@ -148,6 +149,7 @@ struct PrintDone {
     int marginX = 0;
     int marginY = 0;
     std::string error;
+    int errorCode = 0;
     RenderSummary summary;
     bool rendered = false;
 };
@@ -666,7 +668,14 @@ void runCpuTask(ProgressJob &job) {
         },
         &job,
         nullptr, 0, err, int(sizeof(err)), type, int(sizeof(type)), &stats);
-    postRenderFinal(&job, stats, ok ? std::string() : std::string(err));
+    std::string reason;
+    if (!ok) {
+        reason = err;
+        const int code = gq_last_error();
+        if (code != GQ_OK)
+            reason += " [" + std::string(gq_strerror(code)) + "]";
+    }
+    postRenderFinal(&job, stats, reason);
 }
 
 void renderWorkerLoop() {
@@ -1949,11 +1958,13 @@ void doExport() {
         auto *result = new ExportDone;
         result->path = toWide(job->path);
         result->requestedAA = job->settings.antialias;
-        std::string error;
+        RenderError error;
         const bool ok = exportGraphPng(job->doc, job->settings, job->path, &error,
                                        &result->summary);
-        if (!ok)
-            result->error = error;
+        if (!ok) {
+            result->error = error.empty() ? std::string() : error.message;
+            result->errorCode = error.code;
+        }
         if (!IsWindow(job->hwnd) ||
             !PostMessageW(job->hwnd, kMsgExportDone, ok ? 1 : 0,
                           reinterpret_cast<LPARAM>(result)))
@@ -2046,10 +2057,13 @@ void doPrint() {
         result->pageH = job->pageH;
         result->marginX = job->marginX;
         result->marginY = job->marginY;
+        RenderError error;
         result->rendered = renderGraphBgra(job->doc, job->settings, result->bgra,
-                                           &result->error, &result->summary);
-        if (!result->rendered && result->error.empty())
-            result->error = "render cancelled";
+                                           &error, &result->summary);
+        if (!result->rendered) {
+            result->error = error.empty() ? std::string("render cancelled") : error.message;
+            result->errorCode = error.code;
+        }
         if (!IsWindow(job->hwnd) ||
             !PostMessageW(job->hwnd, kMsgPrintDone, 0,
                           reinterpret_cast<LPARAM>(result)))
@@ -2645,7 +2659,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.exportInProgress = false;
         if (!result)
             return 0;
-        if (result->error.empty()) {
+        if (result->error.empty() && result->errorCode == 0) {
             const RenderSummary &s = result->summary;
             wchar_t line[512];
             wchar_t tail[96] = L"";
@@ -2679,7 +2693,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else {
             setStatus(L"Export failed");
-            MessageBoxW(hwnd, (L"Could not export PNG:\n" + toWide(result->error)).c_str(),
+            std::wstring detail = toWide(result->error);
+            if (result->errorCode != 0)
+                detail += L" [" + toWide(gq_strerror(result->errorCode)) + L"]";
+            MessageBoxW(hwnd, (L"Could not export PNG:\n" + detail).c_str(),
                         kTitle, MB_ICONERROR | MB_OK);
         }
         delete result;
@@ -2695,6 +2712,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         bool printed = false;
         std::string error = result->error;
+        if (result->errorCode != 0)
+            error += " [" + std::string(gq_strerror(result->errorCode)) + "]";
         if (result->rendered && result->dc) {
             HDC dc = result->dc;
             DOCINFOW di{};
@@ -3224,7 +3243,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return ok ? 0 : 1;
     }
     if (headless) {
-        std::string error;
         RenderSettings settings;
         settings.useViewBox = !exportRangeSet;
         settings.xmin = exportXmin;
@@ -3237,6 +3255,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         settings.maxDepth = exportDepth;
         settings.antialias = exportAA;
         RenderSummary summary;
+        RenderError error;
         const bool ok = exportGraphPng(g.doc, settings, toUtf8(exportPath), &error,
                                        &summary);
         // A machine-readable report so a build can be checked without opening
@@ -3245,8 +3264,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         // caller redirected it; --export-report always lands in a file.
         std::string report;
         if (!ok) {
-            std::fprintf(stderr, "could not export png: %s\n", error.c_str());
-            report = "error " + error + "\n";
+            const char *reason = gq_strerror(error.code);
+            std::fprintf(stderr, "could not export png: %s: %s\n", reason,
+                         error.message.c_str());
+            report = std::string("error ") + reason + ": " + error.message + "\n";
         } else {
             char line[512];
             std::snprintf(line, sizeof(line),

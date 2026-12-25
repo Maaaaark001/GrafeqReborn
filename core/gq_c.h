@@ -183,6 +183,7 @@ enum GqError {
     GQ_ERR_RENDER,            /* the renderer failed or was cancelled */
     GQ_ERR_OUTPUT_TOO_SMALL,  /* rgba_out cannot hold width*height*4 */
     GQ_ERR_UNSUPPORTED,       /* the requested feature is unavailable here */
+    GQ_ERR_IO,                /* a file could not be read or written */
 };
 int gq_last_error(void);
 const char *gq_strerror(int code);
