@@ -14,6 +14,31 @@ std::string replaceWord(std::string text, const std::string &word,
     return std::regex_replace(text, rx, replacement);
 }
 
+/* The classic graph files store expression text with single-byte glyph
+   codes for the symbols the original font could not map to ASCII.  Turn
+   them into parser text before any other normalisation; 0x1b is the end
+   marker and 0x09 is the conjunct separator. */
+std::string replaceGlyphs(std::string text) {
+    std::string out;
+    out.reserve(text.size() + 32);
+    for (unsigned char c : text) {
+        switch (c) {
+        case 0x1b: break;
+        case 0x09: out += " && "; break;
+        case 0xf0: out += "pi"; break;
+        case 0xdb: out += "floor("; break;
+        case 0xdd: out += ")"; break;
+        case 0xfb: case 0xfd: out += "|"; break;
+        case 0xab: out += "*"; break;
+        case 0xbd: out += " in "; break;
+        case 0xb8: out += " inf "; break;
+        case 0xa7: out += "*pi/180"; break;
+        default: out.push_back(static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
+
 void replaceAll(std::string &s, const std::string &from, const std::string &to) {
     if (from.empty())
         return;
@@ -28,6 +53,8 @@ void replaceAll(std::string &s, const std::string &from, const std::string &to) 
 
 std::string normalizeRelationInput(const std::string &input) {
     std::string s = input;
+    s = std::regex_replace(s, std::regex("\\$f\\d+\\$"), "");
+    s = replaceGlyphs(s);
     replaceAll(s, "\xCF\x80", "pi");       // U+03C0
     replaceAll(s, "\xCE\xB8", "theta");    // U+03B8
     replaceAll(s, "\xE2\x88\x9A", "sqrt"); // U+221A
@@ -58,6 +85,13 @@ std::string normalizeRelationInput(const std::string &input) {
     while (start < s.size() && s[start] == ' ')
         ++start;
     return s.substr(start);
+}
+
+std::string decodeGrafEqText(const std::string &raw) {
+    const std::size_t nul = raw.find('\0');
+    const std::string text =
+        raw.substr(0, nul == std::string::npos ? raw.size() : nul);
+    return normalizeRelationInput(text);
 }
 
 int relationPolarPreference(const std::string &input) {

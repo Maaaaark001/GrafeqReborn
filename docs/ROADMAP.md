@@ -6,8 +6,8 @@ always proven) and then by cost/benefit. Every item names a file:line.
 
 ## Status after the 2026-12-26 fix round
 
-The items below were fixed and are covered by `ctest` (ABI test plus seven
-end-to-end checks, see README):
+The items below were fixed and are covered by `ctest` (two native tests plus
+nine end-to-end checks, see README):
 
 - **P0-1** AA export no longer paints undecided sub-samples; `pixels_true`
   counts only proven coverage, and the applied AA level is reported.
@@ -31,6 +31,10 @@ end-to-end checks, see README):
 - **P2-3** no mutable global is shared with a detached thread any more.
 - **P2-6** the suite is wired into CTest; the tests need only the Python
   standard library.
+- **P2-8** the classic `.gqs` reader/writer is restored
+  (`native/gqs_import.cpp`, `native/gqs_export.cpp`), reachable through
+  Open, File > Import/Export GrafEq, and the headless `--save-gqs` flag;
+  `check_gqs` round-trips a view and imports every installed classic graph.
 - **P2-7** `tools/bootstrap_flint.sh` restores the pinned FLINT/OpenBLAS tree,
   and CMake fails at configure time with an actionable message when it is
   missing or `GQ_FLINT_STATIC` has no archive.

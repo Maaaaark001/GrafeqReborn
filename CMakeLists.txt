@@ -187,6 +187,10 @@ add_executable(GrafeqReborn WIN32
   native/polar_scope.h
   native/relation_utils.cpp
   native/relation_utils.h
+  native/gqs_import.cpp
+  native/gqs_import.h
+  native/gqs_export.cpp
+  native/gqs_export.h
   native/payload.h
   native/mini_json.h
   native/app_model.h
@@ -263,5 +267,8 @@ if(BUILD_TESTING)
                    $<TARGET_FILE:gqcli> $<TARGET_FILE:GrafeqReborn>)
   add_test(NAME check_polar
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_polar.py
+                   $<TARGET_FILE:GrafeqReborn>)
+  add_test(NAME check_gqs
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_gqs.py
                    $<TARGET_FILE:GrafeqReborn>)
 endif()

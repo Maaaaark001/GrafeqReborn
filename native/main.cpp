@@ -1,5 +1,7 @@
 #include "app_model.h"
 #include "graph_canvas.h"
+#include "gqs_export.h"
+#include "gqs_import.h"
 #include "mini_json.h"
 #include "polar_scope.h"
 #include "relation_utils.h"
@@ -34,7 +36,7 @@ namespace {
 
 enum : int {
     CMD_NEW = 1001, CMD_OPEN, CMD_SAVE, CMD_SAVEAS, CMD_EXPORT,
-    CMD_EXIT,
+    CMD_IMPORTGQS, CMD_SAVEGQS, CMD_EXIT,
     CMD_ZOOMIN, CMD_ZOOMOUT, CMD_RESETVIEW, CMD_GRID, CMD_AXES, CMD_TICKS, CMD_UNCERTAIN,
     CMD_BG, CMD_PRINT, CMD_POLAR, CMD_POLARSCOPE, CMD_GPU, CMD_BINDING, CMD_ABOUT, CMD_PAGESETUP,
 };
@@ -1268,6 +1270,102 @@ bool loadJson(const std::string &path, std::string &error) {
 }
 
 
+/* Open a classic `.gqs` graph.  Expressions keep compatibility binding so the
+   file reads the way its author wrote it; grid, axes and ticks are viewer
+   preferences in the classic program, not per-file data, so the imported
+   view starts without them. */
+bool openGqs(const std::string &path, std::string &error) {
+    GqsView view;
+    const std::vector<GqsRelation> imported = importGqsFile(path, &error, &view);
+    if (imported.empty())
+        return false;
+    GraphDoc doc;
+    doc.grid = false;
+    doc.axes = false;
+    doc.ticks = false;
+    if (view.present) {
+        doc.xmin = view.xmin; doc.xmax = view.xmax;
+        doc.ymin = view.ymin; doc.ymax = view.ymax;
+    }
+    doc.blendColors = view.blendColors;
+    doc.bindingNormal = false;
+    gq_set_binding_mode(0);
+    if (view.hasBackground)
+        doc.background = RGB(view.backgroundRed, view.backgroundGreen,
+                             view.backgroundBlue);
+    for (std::size_t i = 0; i < imported.size(); ++i) {
+        RelationItem rel;
+        rel.name = imported[i].name;
+        rel.expression = imported[i].expression;
+        rel.color = imported[i].hasColor
+            ? RGB(imported[i].red, imported[i].green, imported[i].blue)
+            : kPalette[i % (sizeof(kPalette) / sizeof(kPalette[0]))];
+        rel.visible = imported[i].active;
+        std::string normalized, err, type;
+        if (gu::validateRelation(rel.expression, &normalized, &err, &type)) {
+            rel.expression = normalized;
+            rel.type = type;
+        } else {
+            rel.valid = false;
+            rel.error = err;
+        }
+        doc.relations.push_back(std::move(rel));
+    }
+    // An imported .gqs is never edited in place: saving asks for a .gqjson
+    // name so the original file cannot be overwritten with another format.
+    doc.path.clear();
+    doc.modified = true;
+    g.doc = std::move(doc);
+    g.selected = 0;
+    updateAllControls();
+    g.canvas.layers.clear();
+    g.canvas.invalidate();
+    scheduleRender();
+    return true;
+}
+
+/* Write the current graph as a classic `.gqs` file.  Shared by the File menu
+   command and the headless --save-gqs flag. */
+bool writeCurrentGqs(const std::string &path, std::string &error) {
+    std::vector<GqsRelation> relations;
+    relations.reserve(g.doc.relations.size());
+    for (const RelationItem &rel : g.doc.relations) {
+        GqsRelation out;
+        out.name = rel.name;
+        out.expression = rel.expression;
+        out.active = rel.visible;
+        out.hasColor = true;
+        out.red = GetRValue(rel.color);
+        out.green = GetGValue(rel.color);
+        out.blue = GetBValue(rel.color);
+        relations.push_back(std::move(out));
+    }
+    GqsView view;
+    view.present = true;
+    view.blendColors = g.doc.blendColors;
+    view.xmin = g.doc.xmin;
+    view.xmax = g.doc.xmax;
+    view.ymin = g.doc.ymin;
+    view.ymax = g.doc.ymax;
+    view.hasBackground = true;
+    view.backgroundRed = GetRValue(g.doc.background);
+    view.backgroundGreen = GetGValue(g.doc.background);
+    view.backgroundBlue = GetBValue(g.doc.background);
+    return exportGqsFile(path, relations, view, &error);
+}
+
+std::string lowerExtension(const std::string &path) {
+    const std::size_t dot = path.find_last_of('.');
+    const std::size_t slash = path.find_last_of("/\\");
+    if (dot == std::string::npos ||
+        (slash != std::string::npos && dot < slash))
+        return {};
+    std::string ext = path.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    return ext;
+}
+
 std::wstring fileDialog(bool save, const wchar_t *filter, const wchar_t *defExt,
                         const std::wstring &initial) {
     wchar_t buffer[MAX_PATH] = {};
@@ -1290,15 +1388,45 @@ std::wstring fileDialog(bool save, const wchar_t *filter, const wchar_t *defExt,
 
 void doOpen() {
     const std::wstring path = fileDialog(false,
-        L"GrafeqReborn (*.gqjson)\0*.gqjson\0All Files (*.*)\0*.*\0",
+        L"GrafeqReborn (*.gqjson)\0*.gqjson\0GrafEq graph (*.gqs;*.gqf)\0*.gqs;*.gqf\0All Files (*.*)\0*.*\0",
         L"gqjson", {});
     if (path.empty())
         return;
     std::string error;
     const std::string p = toUtf8(path);
-    const bool ok = loadJson(p, error);
+    const std::string ext = lowerExtension(p);
+    const bool ok = (ext == ".gqs" || ext == ".gqf") ? openGqs(p, error)
+                                                     : loadJson(p, error);
     if (!ok)
         MessageBoxW(g.hwnd, (L"Could not open file:\n" + toWide(error)).c_str(),
+                    kTitle, MB_ICONERROR | MB_OK);
+}
+
+void doImportGqs() {
+    const std::wstring path = fileDialog(false,
+        L"GrafEq graph (*.gqs;*.gqf)\0*.gqs;*.gqf\0All Files (*.*)\0*.*\0",
+        L"gqs", {});
+    if (path.empty())
+        return;
+    std::string error;
+    if (!openGqs(toUtf8(path), error))
+        MessageBoxW(g.hwnd, (L"Could not import file:\n" + toWide(error)).c_str(),
+                    kTitle, MB_ICONERROR | MB_OK);
+}
+
+void doSaveGqs() {
+    std::wstring initial = L"graph.gqs";
+    if (!g.doc.path.empty()) {
+        std::filesystem::path src(pathFromUtf8(g.doc.path));
+        initial = src.replace_extension(L".gqs").filename().wstring();
+    }
+    const std::wstring chosen = fileDialog(true,
+        L"GrafEq graph (*.gqs)\0*.gqs\0All Files (*.*)\0*.*\0", L"gqs", initial);
+    if (chosen.empty())
+        return;
+    std::string error;
+    if (!writeCurrentGqs(toUtf8(chosen), error))
+        MessageBoxW(g.hwnd, (L"Could not export .gqs:\n" + toWide(error)).c_str(),
                     kTitle, MB_ICONERROR | MB_OK);
 }
 
@@ -2033,8 +2161,10 @@ void createMenu(HWND hwnd) {
     HMENU file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, CMD_NEW, L"&New Graph\tCtrl+N");
     AppendMenuW(file, MF_STRING, CMD_OPEN, L"&Open...\tCtrl+O");
+    AppendMenuW(file, MF_STRING, CMD_IMPORTGQS, L"&Import GrafEq .gqs...");
     AppendMenuW(file, MF_STRING, CMD_SAVE, L"&Save\tCtrl+S");
     AppendMenuW(file, MF_STRING, CMD_SAVEAS, L"Save &As...");
+    AppendMenuW(file, MF_STRING, CMD_SAVEGQS, L"E&xport GrafEq .gqs...");
     AppendMenuW(file, MF_STRING, CMD_EXPORT, L"&Export PNG...\tCtrl+E");
     AppendMenuW(file, MF_STRING, CMD_PAGESETUP, L"Page Set&up...");
     AppendMenuW(file, MF_STRING, CMD_PRINT, L"&Print...\tCtrl+P");
@@ -2416,6 +2546,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (id) {
         case CMD_NEW: doNew(); return 0;
         case CMD_OPEN: doOpen(); return 0;
+        case CMD_IMPORTGQS: doImportGqs(); return 0;
+        case CMD_SAVEGQS: doSaveGqs(); return 0;
         case CMD_SAVE: doSave(false); return 0;
         case CMD_SAVEAS: doSave(true); return 0;
         case CMD_EXPORT: doExport(); return 0;
@@ -2678,6 +2810,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::wstring openPath;
     std::wstring exportPath;
     std::wstring exportReportPath;
+    std::wstring gqsSavePath;
     int exportWidth = 1600;
     int exportHeight = 1200;
     int exportDepth = 16;
@@ -2715,6 +2848,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                 exportReportPath = argv[++i];
                 exportOptionSet = true;
             }
+            else if (arg == L"--save-gqs" && i + 1 < argc)
+                gqsSavePath = argv[++i];
             else if (arg == L"--print-view")
                 printView = true;
             else if (arg == L"--export-range") {
@@ -2740,10 +2875,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (exportOptionSet && exportPath.empty() && !printView) {
         std::fprintf(stderr,
                      "error: an export option was given without --export <png>\n"
-                     "usage: GrafeqReborn.exe [file.gqjson] --export out.png "
+                     "usage: GrafeqReborn.exe [file.gqjson|file.gqs] --export out.png "
                      "[--export-range xmin xmax ymin ymax] [--width w] [--height h] "
                      "[--export-depth d] [--export-aa n] [--export-timeout ms] "
-                     "[--export-report path]\n");
+                     "[--export-report path] | --save-gqs out.gqs | --print-view\n");
         return 2;
     }
 
@@ -2794,7 +2929,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     };
     g.accel = CreateAcceleratorTableW(accels, int(sizeof(accels) / sizeof(accels[0])));
     const bool headless =
-        !exportPath.empty() || printView;
+        !exportPath.empty() || !gqsSavePath.empty() || printView;
     ShowWindow(hwnd, headless ? SW_HIDE : show);
     UpdateWindow(hwnd);
     // New documents use standard binding; loadJson() overrides this from the
@@ -2802,7 +2937,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     gq_set_binding_mode(1);
     if (!openPath.empty()) {
         std::string error;
-        const bool ok = loadJson(toUtf8(openPath), error);
+        const std::string openExt = lowerExtension(toUtf8(openPath));
+        const bool ok = (openExt == ".gqs" || openExt == ".gqf")
+                            ? openGqs(toUtf8(openPath), error)
+                            : loadJson(toUtf8(openPath), error);
         if (!ok) {
             if (headless) {
                 DestroyWindow(hwnd);
@@ -2819,6 +2957,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                     g.doc.ymin, g.doc.ymax);
         DestroyWindow(hwnd);
         return 0;
+    }
+    if (!gqsSavePath.empty()) {
+        std::string error;
+        const bool ok = writeCurrentGqs(toUtf8(gqsSavePath), error);
+        if (!ok)
+            std::fprintf(stderr, "could not export gqs: %s\n", error.c_str());
+        DestroyWindow(hwnd);
+        return ok ? 0 : 1;
     }
     if (headless) {
         std::string error;
