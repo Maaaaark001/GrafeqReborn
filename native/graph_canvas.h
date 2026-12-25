@@ -75,6 +75,8 @@ struct RenderSummary {
     double ms = 0.0;
     unsigned long long eval_count = 0;
     std::string stop_text;
+    bool complete = false;
+    bool timed_out = false;
 };
 
 bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,

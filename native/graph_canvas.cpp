@@ -851,6 +851,10 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
         totals.ms += stats.time_ms;
         if (stats.max_depth_reached > totals.max_depth_reached)
             totals.max_depth_reached = stats.max_depth_reached;
+        if (!stats.complete)
+            totals.complete = false;
+        if (stats.timed_out)
+            totals.timed_out = true;
         // Worst outcome wins: one timed-out layer makes the whole file a
         // promise it cannot keep.
         if (stats.timed_out)
@@ -861,6 +865,7 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
             totals.stop_reason = stats.stop_reason;
     }
     totals.stop_text = gq_stop_reason_name(totals.stop_reason);
+    totals.complete = totals.pixels_uncertain == 0 && !totals.timed_out;
     if (summary)
         *summary = totals;
     Dib d;
@@ -932,10 +937,10 @@ bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,
     if (summary) {
         char buf[320];
         std::snprintf(buf, sizeof(buf),
-                      "depth=%d aa=%d complete=%d stop=%s true=%d partial=%d "
-                      "uncertain=%d evals=%llu ms=%.1f",
+                      "depth=%d aa=%d complete=%d timed_out=%d stop=%s true=%d "
+                      "partial=%d uncertain=%d evals=%llu ms=%.1f",
                       summary->max_depth_reached, summary->antialias,
-                      summary->pixels_uncertain == 0 ? 1 : 0,
+                      summary->complete ? 1 : 0, summary->timed_out ? 1 : 0,
                       gq_stop_reason_name(summary->stop_reason),
                       summary->pixels_true, summary->pixels_partial,
                       summary->pixels_uncertain, summary->eval_count,

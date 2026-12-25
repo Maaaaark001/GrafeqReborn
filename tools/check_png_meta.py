@@ -95,6 +95,8 @@ with tempfile.TemporaryDirectory() as td:
     check("depth=" in comment and "aa=2" in comment and "evals=" in comment,
           "Comment records depth/aa/evals")
     check("stop=" in comment and "ms=" in comment, "Comment records stop and time")
+    check("complete=1" in comment and "timed_out=0" in comment,
+          "Comment records completeness and the timeout flag")
 
     # The exact renderer writes the same tags.
     r = run(["render", expr, "exact.png", "-1", "1", "-1", "1", "40", "40",
@@ -143,8 +145,9 @@ with tempfile.TemporaryDirectory() as td:
     check(gt.get("Range") == "[-2, 2] x [-2, 2]", "GUI Range matches the view")
     check(gt.get("Size") == "80x64", "GUI Size matches the image")
     gcomment = gt.get("Comment", "")
-    check("complete=1" in gcomment and "stop=frontier exhausted" in gcomment,
-          "GUI Comment records completeness and stop reason")
+    check("complete=1" in gcomment and "timed_out=0" in gcomment and
+          "stop=frontier exhausted" in gcomment,
+          "GUI Comment records completeness, timeout and stop reason")
     m = re.search(r"true=(\d+) partial=(\d+) uncertain=(\d+)", gcomment)
     check(m is not None, "GUI Comment carries the pixel counts")
     if m:
