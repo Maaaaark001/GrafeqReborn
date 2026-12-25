@@ -172,7 +172,8 @@ png 1400x1000 aa=2 depth=12 true=981648 partial=4285 uncertain=0 stop=frontier e
 A failed export writes `error <reason>: <detail>` instead of a `png ...` line
 (`<reason>` is the `GqError` name from `gq_strerror()`), prints the same to
 stderr, exits non-zero and leaves no PNG behind; a previous PNG at the target
-path is never damaged by a failed export.
+path is never damaged by a failed export (the image is written to a
+temporary path and renamed into place).
 
 `gqcli.exe` is the smaller front end:
 
@@ -449,6 +450,7 @@ png 1400x1000 aa=2 depth=12 true=981648 partial=4285 uncertain=0 stop=frontier e
 导出失败时写的是 `error <reason>: <detail>` 而不是 `png ...` 行
 （`<reason>` 是 `gq_strerror()` 的 `GqError` 名称），stderr 打印同样的内容，
 退出码非零且不留下半成品 PNG；目标路径上原有的 PNG 不会被失败的导出破坏。
+（PNG 先写到目标旁边的临时文件，再改名就位。）
 
 `gqcli.exe` 是精简前端：
 

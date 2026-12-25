@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -176,12 +177,26 @@ static int writePngCore(const char *path, const unsigned char *rgba,
     addChunk(out, "IDAT", compressed.data(), compressed.size());
     addChunk(out, "IEND", nullptr, 0);
 
-    std::FILE *f = gq_fopen_utf8(path, "wb");
+    // Write to a temporary path and rename it into place, so a failed or
+    // interrupted write never leaves a truncated PNG at the target path and
+    // never destroys the previous image there.
+    const std::string tempPath = std::string(path) + ".tmp";
+    std::FILE *f = gq_fopen_utf8(tempPath.c_str(), "wb");
     if (!f)
         return GQ_PNG_OPEN_FAILED;
     const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-    std::fclose(f);
-    return ok ? GQ_PNG_OK : GQ_PNG_WRITE_FAILED;
+    // Buffered writes can fail at close time only, so the close result is
+    // part of the answer; a full disk is the usual reason.
+    const bool closed = std::fclose(f) == 0;
+    if (!ok || !closed) {
+        gq_remove_utf8(tempPath.c_str());
+        return GQ_PNG_WRITE_FAILED;
+    }
+    if (!gq_replace_utf8(tempPath.c_str(), path)) {
+        gq_remove_utf8(tempPath.c_str());
+        return GQ_PNG_WRITE_FAILED;
+    }
+    return GQ_PNG_OK;
 }
 
 extern "C" int gq_write_png_ex(const char *path, const unsigned char *rgba,

@@ -6,7 +6,9 @@ prose: an unwritable path and a degenerate view range are different
 problems, and `--export-report` is the channel that carries the answer.
 Every failure has to name its `GqError` reason (the same string
 `gq_strerror()` returns), still print the detail, exit non-zero, and leave
-no half-written PNG behind; a success still starts with "png ".
+no half-written PNG behind (the image is written to a temporary path and
+renamed into place, so a failed write leaves no temporary file either); a
+success still starts with "png ".
 """
 import json
 import subprocess
@@ -70,6 +72,8 @@ with tempfile.TemporaryDirectory() as td:
     check("stop=" in text and "evals=" in text, "the summary names stop and evals")
     check(good.exists() and good.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n",
           "the valid export wrote a PNG")
+    check(not Path(str(good) + ".tmp").exists(),
+          "a successful export leaves no temporary file")
 
     # An unwritable destination: the parent directory does not exist.  The
     # reason must be the file access, not a rendering failure.
@@ -96,6 +100,21 @@ with tempfile.TemporaryDirectory() as td:
           "the report names the argument reason")
     check("Invalid export range" in text, "the report keeps the range detail")
     check(not bad_range.exists(), "the rejected range wrote no PNG")
+
+    # Publishing the image is a rename: a target that cannot be replaced (a
+    # directory) fails, leaves the directory alone, and leaves no temporary
+    # file behind, so a later export to the same name is not blocked.
+    blocked = Path(td) / "blocked.png"
+    blocked.mkdir()
+    blocked_report = Path(td) / "blocked.txt"
+    r = export(td, blocked, blocked_report)
+    text = report_text(blocked_report)
+    check(r.returncode != 0, "an unreplaceable target exits non-zero")
+    check(text.startswith("error could not access the file:"),
+          "the unreplaceable target names the file-access reason")
+    check(blocked.is_dir(), "the unreplaceable target is left alone")
+    check(not Path(td, "blocked.png.tmp").exists(),
+          "the failed write leaves no temporary file")
 
     # The earlier good PNG is untouched by the failures that followed.
     check(good.exists() and good.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n",

@@ -6,7 +6,9 @@ extern "C" {
 
 /* Write an 8-bit RGBA PNG.  `path` is UTF-8 on every platform (on Windows
    it is converted to UTF-16 before opening).  Returns 1 on success, 0 on
-   failure. */
+   failure.  The image is written to a temporary path next to the target and
+   renamed into place, so a failed or interrupted write never leaves a
+   truncated file and never destroys the previous image there. */
 int gq_write_png(const char *path, const unsigned char *rgba, int width, int height);
 
 /* Why gq_write_png failed.  The 0/1 contract is unchanged; callers that want

@@ -67,9 +67,14 @@
   dialogs append `[<reason>]` and a failed progressive render appends the
   code to its message.  The PNG writer's failure is named through
   `gq_png_result_name()`, and `gq_strerror()` has text for `GQ_ERR_IO`.
+  The PNG writer also publishes atomically: it writes a temporary file next
+  to the target and renames it into place (`MoveFileExW` on Windows), so a
+  failed or interrupted write never leaves a truncated PNG and never
+  destroys the previous image at that path.
   `tools/check_export_errors.py` (CTest `check_export_errors`) covers a
   valid export, an unwritable destination, a degenerate range, and that a
-  failed export leaves no half-written PNG and no damaged previous file.
+  failed export leaves no half-written PNG, no temporary file and no
+  damaged previous file.
   `gqcli` names the reason too: render failures append `[<reason>]` to the
   message and PNG write failures name the writer result
   (`could not write PNG: <gq_png_result_name>`), in text and `--json`.

@@ -60,7 +60,8 @@ eleven end-to-end checks, see README):
   the GUI and CLI export paths carry the same code: `--export-report`
   writes `error <reason>: <detail>` on failure, the GUI export/print
   dialogs append `[<reason>]`, and `tools/check_export_errors.py` (CTest
-  `check_export_errors`) verifies the failure contract.
+  `check_export_errors`) verifies the failure contract.  PNG exports are
+  published atomically (temporary file plus rename).
 - **P2-5** the JSON document is read through a versioned loader: unknown
   versions are rejected with a message instead of silently reinterpreted,
   and `tools/check_json.py` (CTest `check_json`) round-trips a document.
