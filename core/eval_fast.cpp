@@ -710,6 +710,14 @@ Tri evalBoolFast(const Expr &e, const Box &box) {
             const Tri t = compareIntervals(e.kind, a, b);
             if (t != Tri::Unknown) return t;
         }
+        // evalValueFast falls back to the plain enclosure for point boxes
+        // and for boxes wider than one unit, so the second attempt would
+        // repeat exactly the evaluation above and reach the same Unknown.
+        {
+            const double wx = box.x1 - box.x0, wy = box.y1 - box.y0;
+            if (wx <= 0.0 || wy <= 0.0 || std::max(wx, wy) >= 1.0)
+                return Tri::Unknown;
+        }
         if (!evalValueFast(*e.args[0], box, a) ||
             !evalValueFast(*e.args[1], box, b))
             return Tri::Unknown;
