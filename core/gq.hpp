@@ -69,6 +69,9 @@ struct Expr {
     // parser to subtrees that are reached more than once after
     // hash-consing.  -1 means "not shared, evaluate every time".
     int shareId = -1;
+    // Tree height, maintained while parsing so associative chains built by
+    // loops (x*x*x*...) can be bounded by the same limit as nested syntax.
+    int height = 1;
 };
 
 struct Relation {

@@ -312,58 +312,26 @@ bool intervalHoldsInteger(const arb_t x) {
     return std::ceil(lo) <= std::floor(hi);
 }
 
+// Bound the size of exact rationals produced while classifying an exponent.
+// A rational this large cannot be a small odd-denominator exponent, and
+// letting nested powers grow without a bound turns a short expression into
+// gigabytes of integers.
+bool rationalFits(const fmpq_t q) {
+    return fmpz_bits(fmpq_numref(q)) <= 2048 &&
+           fmpz_bits(fmpq_denref(q)) <= 2048;
+}
+
 // Exact rational value of an expression built only from literals and
-// arithmetic.  Recognises constant exponents such as 1/3 so a negative base
-// can take the real odd-root branch instead of being declared undefined.
+// arithmetic.  Constant exponents such as 1/3 stay as written (the folder
+// only replaces a constant when the double round-trips exactly), so a
+// negative base can take the real odd-root branch instead of being declared
+// undefined.
 bool exactRationalValue(const Expr &e, fmpq_t out) {
     switch (e.kind) {
     case NodeKind::Number: {
         const double v = e.number;
         if (!std::isfinite(v))
             return false;
-        // Constant folding turns a written fraction such as 1/3 into its
-        // nearest double.  When that double is not a small dyadic rational,
-        // recover the small fraction the text meant (continued fractions), so
-        // x^(1/3) still takes the real odd-root branch for negative x.
-        {
-            double x = v;
-            long long p0 = 0, q0 = 1, p1 = 1, q1 = 0;
-            bool found = false;
-            for (int i = 0; i < 24; ++i) {
-                const double a = std::floor(x);
-                if (!std::isfinite(a) || std::fabs(a) > 1e15)
-                    break;
-                const long long ai = static_cast<long long>(a);
-                const long long p2 = ai * p1 + p0;
-                const long long q2 = ai * q1 + q0;
-                if (q2 <= 0 || q2 > 4096 || std::llabs(p2) > 1000000)
-                    break;
-                p0 = p1; q0 = q1;
-                p1 = p2; q1 = q2;
-                const double frac = x - a;
-                if (std::fabs(frac) < 1e-15)
-                    break;
-                x = 1.0 / frac;
-                if (!std::isfinite(x))
-                    break;
-            }
-            if (q1 > 0 && q1 <= 4096) {
-                const double approx = double(p1) / double(q1);
-                if (std::fabs(approx - v) <= 1e-12 * std::max(1.0, std::fabs(v)))
-                    found = true;
-            }
-            if (found && q1 > 0 && q1 <= 4096) {
-                fmpz_t num, den;
-                fmpz_init(num);
-                fmpz_init(den);
-                fmpz_set_si(num, p1);
-                fmpz_set_si(den, q1);
-                fmpq_set_fmpz_frac(out, num, den);
-                fmpz_clear(num);
-                fmpz_clear(den);
-                return true;
-            }
-        }
         int exp2 = 0;
         const double m = std::frexp(v, &exp2);
         // v = m * 2^exp2 with |m| in [0.5, 1); m * 2^53 is an integer.
@@ -411,6 +379,8 @@ bool exactRationalValue(const Expr &e, fmpq_t out) {
                 ok = false;
             else
                 fmpq_div(out, a, b);
+            if (ok && !rationalFits(out))
+                ok = false;
         }
         fmpq_clear(a);
         fmpq_clear(b);
@@ -425,12 +395,26 @@ bool exactRationalValue(const Expr &e, fmpq_t out) {
         bool ok = exactRationalValue(*e.args[0], a) &&
                   exactRationalValue(*e.args[1], b);
         if (ok) {
+            fmpz_t lim;
+            fmpz_init(lim);
+            fmpz_set_si(lim, 64);
             if (!fmpz_is_one(fmpq_denref(b)) ||
-                !fmpz_fits_si(fmpq_numref(b)) ||
-                std::labs(fmpz_get_si(fmpq_numref(b))) > 64)
+                fmpz_cmpabs(fmpq_numref(b), lim) > 0)
                 ok = false;
-            else
-                fmpq_pow_si(out, a, fmpz_get_si(fmpq_numref(b)));
+            else {
+                const slong n = fmpz_get_si(fmpq_numref(b));
+                const unsigned long long an =
+                    n < 0 ? static_cast<unsigned long long>(-n)
+                          : static_cast<unsigned long long>(n);
+                if ((fmpz_bits(fmpq_numref(a)) * an > 2048 ||
+                     fmpz_bits(fmpq_denref(a)) * an > 2048))
+                    ok = false;
+                else if (fmpq_is_zero(a) && n < 0)
+                    ok = false;
+                else
+                    fmpq_pow_si(out, a, n);
+            }
+            fmpz_clear(lim);
         }
         fmpq_clear(a);
         fmpq_clear(b);
@@ -486,6 +470,25 @@ bool oddRationalPower(const arb_t base, slong p, ulong q, arb_t out) {
     return ok;
 }
 
+// Only these node kinds can produce a rational value from the arithmetic
+// above.  Skipping the exact-rational walk for variables and transcendental
+// exponents avoids an fmpq allocation on every box of x^y or e^x.
+bool couldBeRational(const Expr &e) {
+    switch (e.kind) {
+    case NodeKind::Number:
+    case NodeKind::Neg:
+    case NodeKind::Abs:
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Div:
+    case NodeKind::Pow:
+        return true;
+    default:
+        return false;
+    }
+}
+
 Eval evalPower(const Expr &baseExpr, const Expr &expExpr, const Box &box) {
     Eval base = evalArith(baseExpr, box);
     if (base.dom == Domain::Empty)
@@ -532,14 +535,15 @@ Eval evalPower(const Expr &baseExpr, const Expr &expExpr, const Box &box) {
         fmpq_t qexp;
         fmpq_init(qexp);
         const bool rationalOdd =
-            exactRationalValue(expExpr, qexp) &&
+            couldBeRational(expExpr) && exactRationalValue(expExpr, qexp) &&
             fmpz_is_odd(fmpq_denref(qexp));
         if (rationalOdd) {
-            const bool small =
-                fmpz_fits_si(fmpq_denref(qexp)) &&
-                fmpz_fits_si(fmpq_numref(qexp)) &&
-                fmpz_get_ui(fmpq_denref(qexp)) <= 4096 &&
-                std::labs(fmpz_get_si(fmpq_numref(qexp))) <= 4096;
+            fmpz_t lim;
+            fmpz_init(lim);
+            fmpz_set_si(lim, 4096);
+            const bool small = fmpz_cmp_ui(fmpq_denref(qexp), 4096) <= 0 &&
+                               fmpz_cmpabs(fmpq_numref(qexp), lim) <= 0;
+            fmpz_clear(lim);
             if (small) {
                 const ulong q = fmpz_get_ui(fmpq_denref(qexp));
                 const slong p = fmpz_get_si(fmpq_numref(qexp));

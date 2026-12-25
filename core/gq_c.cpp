@@ -80,6 +80,20 @@ static void storeStats(GqStats *stats, const gq::RenderResult &res) {
 #undef GQ_SET
 }
 
+// Clear only the bytes the caller says it allocated.  A caller built against
+// an older header may pass a smaller GqStats; memset(sizeof(GqStats)) would
+// write past its object.  struct_size is field zero in every ABI version.
+static void clearStats(GqStats *stats) {
+    if (!stats)
+        return;
+    const int callerSize = stats->struct_size;
+    const int cap = (callerSize <= 0 || callerSize > int(sizeof(GqStats)))
+                        ? int(sizeof(GqStats))
+                        : callerSize;
+    std::memset(stats, 0, size_t(cap));
+    stats->struct_size = callerSize;
+}
+
 int gq_abi_version(void) {
     return GQ_ABI_VERSION;
 }
@@ -98,11 +112,7 @@ static int renderCommon(const char *relation,
         errbuf[0] = '\0';
     if (typebuf && typebuf_size > 0)
         typebuf[0] = '\0';
-    if (stats) {
-        const int callerSize = stats->struct_size;
-        std::memset(stats, 0, sizeof(*stats));
-        stats->struct_size = callerSize;
-    }
+    clearStats(stats);
     if (!relation) {
         copyText("missing relation", errbuf, errbuf_size);
         return 0;
@@ -161,8 +171,7 @@ static int renderProgressiveCommon(const char *relation,
         errbuf[0] = '\0';
     if (typebuf && typebuf_size > 0)
         typebuf[0] = '\0';
-    if (stats)
-        std::memset(stats, 0, sizeof(*stats));
+    clearStats(stats);
     if (!relation) {
         copyText("missing relation", errbuf, errbuf_size);
         return 0;
@@ -210,6 +219,7 @@ static int renderProgressiveCommon(const char *relation,
         if (c->rgba_out && c->rgba_size >= int(bytes))
             std::memcpy(c->rgba_out, res.rgba.data(), bytes);
         GqStats st{};
+        st.struct_size = int(sizeof(GqStats));
         st.pixels_true = res.pixels_true;
         st.pixels_uncertain = res.pixels_uncertain;
         st.pixels_complete = res.pixels_complete;
@@ -221,8 +231,7 @@ static int renderProgressiveCommon(const char *relation,
         st.antialias = res.antialias_applied;
         st.eval_count = res.eval_count;
         st.time_ms = res.time_ms;
-        if (c->stats)
-            *c->stats = st;
+        storeStats(c->stats, res);
         if (!c->callback)
             return true;
         return c->callback(res.rgba.data(), res.width, res.height, &st, c->user) != 0;

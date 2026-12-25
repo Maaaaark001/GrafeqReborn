@@ -1,5 +1,8 @@
 #include "gq.hpp"
 
+#include <flint/fmpq.h>
+#include <flint/fmpz.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -62,6 +65,14 @@ std::shared_ptr<Expr> makeNode(NodeKind kind) {
     return e;
 }
 
+void updateHeight(Expr &e) {
+    int childHeight = 0;
+    for (const auto &a : e.args)
+        if (a && a->height > childHeight)
+            childHeight = a->height;
+    e.height = childHeight + 1;
+}
+
 std::shared_ptr<Expr> makeNumber(double v) {
     auto e = makeNode(NodeKind::Number);
     e->number = v;
@@ -71,6 +82,7 @@ std::shared_ptr<Expr> makeNumber(double v) {
 std::shared_ptr<Expr> makeUnary(NodeKind kind, std::shared_ptr<Expr> a) {
     auto e = makeNode(kind);
     e->args.push_back(std::move(a));
+    updateHeight(*e);
     return e;
 }
 
@@ -79,6 +91,7 @@ std::shared_ptr<Expr> makeBinary(NodeKind kind, std::shared_ptr<Expr> a,
     auto e = makeNode(kind);
     e->args.push_back(std::move(a));
     e->args.push_back(std::move(b));
+    updateHeight(*e);
     return e;
 }
 
@@ -347,6 +360,7 @@ std::shared_ptr<Expr> guardedBy(const std::shared_ptr<Expr> &cond,
                                 const std::shared_ptr<Expr> &value) {
     auto e = makeNode(NodeKind::If);
     e->args = {cond, value, undefinedValue()};
+    updateHeight(*e);
     return e;
 }
 
@@ -593,81 +607,168 @@ std::shared_ptr<Expr> simplifyTautologies(const std::shared_ptr<Expr> &e) {
     return copy;
 }
 
-// Fold subtrees with no variables (the degree suffix, cos(72), 2*pi, ...)
-// into one double constant.  This shrinks the tree the renderer walks on
-// every box and removes a handful of trig calls per evaluation.
-bool evalConstDouble(const Expr &e, double &out) {
+// Exact binary rational value of a finite double.  This is the value the
+// parser stores for a decimal literal: rounding to double is the only
+// approximation in the input, and every later step must treat it as exact.
+bool doubleToRational(double v, fmpq_t out) {
+    if (!std::isfinite(v))
+        return false;
+    int exp2 = 0;
+    const double m = std::frexp(v, &exp2);
+    // v = m * 2^exp2 with |m| in [0.5, 1); m * 2^53 is an integer.
+    const long long mant = std::llround(m * 9007199254740992.0);
+    fmpz_t num, den;
+    fmpz_init(num);
+    fmpz_init(den);
+    fmpz_set_si(num, mant);
+    fmpz_one(den);
+    const int shift = exp2 - 53;
+    if (shift >= 0)
+        fmpz_mul_2exp(num, num, static_cast<flint_bitcnt_t>(shift));
+    else
+        fmpz_mul_2exp(den, den, static_cast<flint_bitcnt_t>(-shift));
+    fmpq_set_fmpz_frac(out, num, den);
+    fmpz_clear(num);
+    fmpz_clear(den);
+    return true;
+}
+
+// See core/eval.cpp: keep exact rationals bounded while folding.  Only values
+// that round-trip through a double are folded, so anything this large would
+// be rejected by exactRationalToDouble anyway.
+bool rationalFits(const fmpq_t q) {
+    return fmpz_bits(fmpq_numref(q)) <= 2048 &&
+           fmpz_bits(fmpq_denref(q)) <= 2048;
+}
+
+// Exact value of a constant subtree built only from literals and exact
+// arithmetic.  Transcendental constants deliberately return false: folding
+// sin(1) or pi to a double would make the renderer prove a statement about
+// the rounded constant rather than the written expression.
+bool evalConstRational(const Expr &e, fmpq_t out) {
     switch (e.kind) {
     case NodeKind::Number:
-        out = e.number;
-        return std::isfinite(out);
-    case NodeKind::Pi:
-        out = 3.14159265358979323846;
-        return true;
-    case NodeKind::E:
-        out = 2.71828182845904523536;
-        return true;
+        return doubleToRational(e.number, out);
     case NodeKind::Neg: {
-        double a = 0.0;
-        if (e.args.size() != 1 || !evalConstDouble(*e.args[0], a)) return false;
-        out = -a;
+        if (e.args.size() != 1 || !evalConstRational(*e.args[0], out))
+            return false;
+        fmpq_neg(out, out);
         return true;
     }
     case NodeKind::Abs: {
-        double a = 0.0;
-        if (e.args.size() != 1 || !evalConstDouble(*e.args[0], a)) return false;
-        out = std::fabs(a);
+        if (e.args.size() != 1 || !evalConstRational(*e.args[0], out))
+            return false;
+        fmpq_abs(out, out);
         return true;
     }
     case NodeKind::Add:
     case NodeKind::Sub:
     case NodeKind::Mul:
     case NodeKind::Div: {
-        if (e.args.size() != 2) return false;
-        double a = 0.0, b = 0.0;
-        if (!evalConstDouble(*e.args[0], a) || !evalConstDouble(*e.args[1], b))
+        if (e.args.size() != 2)
             return false;
-        switch (e.kind) {
-        case NodeKind::Add: out = a + b; break;
-        case NodeKind::Sub: out = a - b; break;
-        case NodeKind::Mul: out = a * b; break;
-        default:
-            if (b == 0.0) return false;
-            out = a / b;
-            break;
+        fmpq_t a, b;
+        fmpq_init(a);
+        fmpq_init(b);
+        bool ok = evalConstRational(*e.args[0], a) &&
+                  evalConstRational(*e.args[1], b);
+        if (ok) {
+            if (e.kind == NodeKind::Add)
+                fmpq_add(out, a, b);
+            else if (e.kind == NodeKind::Sub)
+                fmpq_sub(out, a, b);
+            else if (e.kind == NodeKind::Mul)
+                fmpq_mul(out, a, b);
+            else if (fmpq_is_zero(b))
+                ok = false;
+            else
+                fmpq_div(out, a, b);
+            if (ok && !rationalFits(out))
+                ok = false;
         }
-        return std::isfinite(out);
-    }
-    case NodeKind::Cos:
-    case NodeKind::Sin: {
-        double a = 0.0;
-        if (e.args.size() != 1 || !evalConstDouble(*e.args[0], a)) return false;
-        out = e.kind == NodeKind::Cos ? std::cos(a) : std::sin(a);
-        return std::isfinite(out);
+        fmpq_clear(a);
+        fmpq_clear(b);
+        return ok;
     }
     case NodeKind::Pow: {
-        if (e.args.size() != 2) return false;
-        double a = 0.0, b = 0.0;
-        if (!evalConstDouble(*e.args[0], a) || !evalConstDouble(*e.args[1], b))
+        if (e.args.size() != 2)
             return false;
-        out = std::pow(a, b);
-        return std::isfinite(out);
+        fmpq_t a, b;
+        fmpq_init(a);
+        fmpq_init(b);
+        bool ok = evalConstRational(*e.args[0], a) &&
+                  evalConstRational(*e.args[1], b);
+        if (ok) {
+            if (fmpq_is_zero(a) && fmpz_sgn(fmpq_numref(b)) < 0)
+                ok = false;
+            else {
+                fmpz_t lim;
+                fmpz_init(lim);
+                fmpz_set_si(lim, 64);
+                if (!fmpz_is_one(fmpq_denref(b)) ||
+                    fmpz_cmpabs(fmpq_numref(b), lim) > 0) {
+                    ok = false;
+                } else {
+                    const slong n = fmpz_get_si(fmpq_numref(b));
+                    const unsigned long long an =
+                        n < 0 ? static_cast<unsigned long long>(-n)
+                              : static_cast<unsigned long long>(n);
+                    if (fmpz_bits(fmpq_numref(a)) * an > 2048 ||
+                        fmpz_bits(fmpq_denref(a)) * an > 2048)
+                        ok = false;
+                    else if (fmpq_is_zero(a) && n < 0)
+                        ok = false;
+                    else
+                        fmpq_pow_si(out, a, n);
+                }
+                fmpz_clear(lim);
+            }
+        }
+        fmpq_clear(a);
+        fmpq_clear(b);
+        return ok;
     }
     default:
         return false;
     }
 }
 
+// True when `q` is exactly the value of some double.  Comparing the nearest
+// double's exact rational value back against `q` also rejects overflow and
+// underflow, so a folded literal never replaces a wider value silently.
+bool exactRationalToDouble(const fmpq_t q, double &out) {
+    const double d = fmpq_get_d(q);
+    if (!std::isfinite(d))
+        return false;
+    fmpq_t back;
+    fmpq_init(back);
+    const bool same = doubleToRational(d, back) && fmpq_equal(q, back);
+    fmpq_clear(back);
+    if (same)
+        out = d;
+    return same;
+}
+
 std::shared_ptr<Expr> foldConstants(const std::shared_ptr<Expr> &e) {
     if (!e)
+        return e;
+    // Keep literals exactly as parsed (including the sign of -0.0); there is
+    // nothing to fold and re-encoding a literal through fmpq would only risk
+    // changing it.
+    if (e->kind == NodeKind::Number)
         return e;
     auto copy = std::make_shared<Expr>(*e);
     copy->args.clear();
     for (const auto &a : e->args)
         copy->args.push_back(foldConstants(a));
-    double value = 0.0;
-    if (evalConstDouble(*copy, value))
-        return makeNumber(value);
+    fmpq_t value;
+    fmpq_init(value);
+    double rounded = 0.0;
+    const bool folded = evalConstRational(*copy, value) &&
+                        exactRationalToDouble(value, rounded);
+    fmpq_clear(value);
+    if (folded)
+        return makeNumber(rounded);
     return copy;
 }
 
@@ -1049,6 +1150,7 @@ public:
                 fail("unexpected token '" + peek().text + "'");
             if (!root)
                 fail("empty relation");
+            checkHeight(root);
             if (!exprIsBoolean(*root)) {
                 // A bare expression is interpreted as expression = 0, which is
                 // a convenient extension for interactive use.
@@ -1114,6 +1216,12 @@ private:
         explicit DepthGuard(int &d) : depth(d) { ++depth; }
         ~DepthGuard() { --depth; }
     };
+
+    void checkHeight(const std::shared_ptr<Expr> &e) {
+        if (e && e->height > kMaxExpressionDepth)
+            fail("expression nesting too deep (limit " +
+                 std::to_string(kMaxExpressionDepth) + ")");
+    }
 
     std::shared_ptr<Expr> rewriteMultis(const std::shared_ptr<Expr> &e) {
         if (!e)
@@ -1550,11 +1658,13 @@ private:
     std::shared_ptr<Expr> parseAdd() {
         auto left = parseMul();
         for (;;) {
-            if (matchOp("+"))
+            if (matchOp("+")) {
                 left = makeBinary(NodeKind::Add, left, parseMul());
-            else if (matchOp("-"))
+                checkHeight(left);
+            } else if (matchOp("-")) {
                 left = makeBinary(NodeKind::Sub, left, parseMul());
-            else
+                checkHeight(left);
+            } else
                 break;
         }
         return left;
@@ -1565,10 +1675,13 @@ private:
         for (;;) {
             if (matchOp("*")) {
                 left = makeBinary(NodeKind::Mul, left, parseUnary());
+                checkHeight(left);
             } else if (matchOp("/")) {
                 left = makeBinary(NodeKind::Div, left, parseUnary());
+                checkHeight(left);
             } else if (startsImplicit()) {
                 left = makeBinary(NodeKind::Mul, left, parsePower());
+                checkHeight(left);
             } else {
                 break;
             }
@@ -1609,6 +1722,7 @@ private:
         while (matchOp("!")) {
             auto plusOne = makeBinary(NodeKind::Add, base, makeNumber(1.0));
             base = makeUnary(NodeKind::Gamma, plusOne);
+            checkHeight(base);
         }
         return base;
     }
@@ -1622,13 +1736,16 @@ private:
         for (;;) {
             if (matchOp("*")) {
                 result = makeBinary(NodeKind::Mul, result, parseUnary());
+                checkHeight(result);
             } else if (matchOp("/")) {
                 result = makeBinary(NodeKind::Div, result, parseUnary());
+                checkHeight(result);
             } else if (startsImplicit()) {
                 if (peek().type == TokType::Ident &&
                     isTrigFunctionName(lower(peek().text)))
                     break;
                 result = makeBinary(NodeKind::Mul, result, parsePower());
+                checkHeight(result);
             } else {
                 break;
             }
@@ -1717,10 +1834,12 @@ private:
                 auto e = makeNode(NodeKind::MultiInv);
                 e->paramName = multiIt->second;
                 e->args = std::move(args);
+                updateHeight(*e);
                 return e;
             }
             auto e = makeNode(kind);
             e->args = std::move(args);
+            updateHeight(*e);
             return applyUnitScale(name, e);
         }
         if (arity != 1)
@@ -1734,10 +1853,12 @@ private:
             auto e = makeNode(NodeKind::MultiInv);
             e->paramName = multiIt->second;
             e->args = {arg};
+            updateHeight(*e);
             return e;
         }
         auto e = makeNode(kind);
         e->args = {arg};
+        updateHeight(*e);
         std::shared_ptr<Expr> base = applyUnitScale(name, e);
         if (exponent)
             return makeBinary(NodeKind::Pow, base, exponent);
@@ -1762,6 +1883,7 @@ private:
             auto e = makeNode(NodeKind::If);
             e->args = {makeBinary(NodeKind::Lt, arg, makeNumber(0.0)),
                        thenE, elseE};
+            updateHeight(*e);
             return e;
         };
         auto definedOn = [&](std::shared_ptr<Expr> cond,
@@ -1769,6 +1891,7 @@ private:
             auto e = makeNode(NodeKind::If);
             e->args = {cond, value,
                        makeBinary(NodeKind::Div, makeNumber(0.0), makeNumber(0.0))};
+            updateHeight(*e);
             return e;
         };
         auto withinUnit = [&]() {
@@ -1897,6 +2020,7 @@ private:
             return args[0];
         auto list = makeNode(NodeKind::Add); // never used as a list; marker only
         list->args = args;
+        updateHeight(*list);
         return list;
     }
 
@@ -1952,6 +2076,7 @@ private:
                 for (std::size_t i = values.size(); i-- > 0;) {
                     auto ifn = makeNode(NodeKind::If);
                     ifn->args = {conds[i], values[i], result};
+                    updateHeight(*ifn);
                     result = ifn;
                 }
                 return result;
@@ -1967,6 +2092,7 @@ private:
             take();
             auto e = makeNode(NodeKind::Set);
             e->args = std::move(values);
+            updateHeight(*e);
             return e;
         }
         if (t.type != TokType::Ident)
@@ -2016,6 +2142,7 @@ private:
                 take();
                 auto e = makeNode(NodeKind::If);
                 e->args = {cond, thenE, elseE};
+                updateHeight(*e);
                 return e;
             }
             fail("if requires parentheses");
@@ -2046,6 +2173,7 @@ private:
                 fail("root requires an index and a radicand");
             auto e = makeNode(NodeKind::Root);
             e->args = {args[0], args[1]};
+            updateHeight(*e);
             return e;
         }
         if (name == "gcd" || name == "lcm") {
@@ -2055,6 +2183,7 @@ private:
                 fail(name + " requires at least two arguments");
             auto e = makeNode(name == "gcd" ? NodeKind::Gcd : NodeKind::Lcm);
             e->args = std::move(args);
+            updateHeight(*e);
             return e;
         }
         if (name == "min_2" || name == "max_2" ||
@@ -2091,6 +2220,7 @@ private:
             e->args.push_back(std::move(order));
             for (auto &v : values)
                 e->args.push_back(std::move(v));
+            updateHeight(*e);
             return e;
         }
         if (name == "min" || name == "max") {
@@ -2100,6 +2230,7 @@ private:
                 fail(name + " requires at least two values");
             auto e = makeNode(name == "min" ? NodeKind::Min : NodeKind::Max);
             e->args = std::move(args);
+            updateHeight(*e);
             return e;
         }
         if (name == "mod") {
@@ -2109,6 +2240,7 @@ private:
                 fail("mod requires two arguments");
             auto e = makeNode(NodeKind::Mod);
             e->args = {args[0], args[1]};
+            updateHeight(*e);
             return e;
         }
         if (name == "median") {
@@ -2121,14 +2253,17 @@ private:
                 auto e = makeNode(NodeKind::MinN);
                 e->args.push_back(makeNumber(double(n / 2 + 1)));
                 e->args.insert(e->args.end(), args.begin(), args.end());
+                updateHeight(*e);
                 return e;
             }
             auto lower = makeNode(NodeKind::MinN);
             lower->args.push_back(makeNumber(double(n / 2)));
             lower->args.insert(lower->args.end(), args.begin(), args.end());
+            updateHeight(*lower);
             auto upper = makeNode(NodeKind::MinN);
             upper->args.push_back(makeNumber(double(n / 2 + 1)));
             upper->args.insert(upper->args.end(), args.begin(), args.end());
+            updateHeight(*upper);
             return makeBinary(NodeKind::Div,
                               makeBinary(NodeKind::Add, lower, upper),
                               makeNumber(2.0));

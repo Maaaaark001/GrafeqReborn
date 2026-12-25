@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <windowsx.h>
 
 namespace {
@@ -27,6 +28,18 @@ double niceStep(double span) {
 }
 
 constexpr double kPi = 3.14159265358979323846;
+
+// True when the span is wide enough to contain several distinct doubles at
+// its own magnitude.  A span of one ULP makes every `x += step` a no-op.
+bool spanUsable(double lo, double hi) {
+    if (!std::isfinite(lo) || !std::isfinite(hi) || !(hi > lo))
+        return false;
+    const double scale = std::max(std::fabs(lo), std::fabs(hi));
+    if (scale == 0.0)
+        return true;
+    const double ulp = std::nextafter(scale, std::numeric_limits<double>::infinity()) - scale;
+    return (hi - lo) >= 16.0 * ulp;
+}
 
 struct PolarProjection {
     bool polar = false;
@@ -132,6 +145,28 @@ void drawGraph(HDC dc, int w, int h, const GraphDoc &doc,
     const UINT oldAlign = SetTextAlign(dc, TA_CENTER | TA_TOP);
     const double sx = niceStep(xmax - xmin);
     const double sy = niceStep(ymax - ymin);
+    // Grid/tick lines in index space.  `v += step` can stop advancing when
+    // the view is centred on a huge coordinate and the span is only a few
+    // ULPs wide; a fixed cap plus a no-progress check keeps the paint loop
+    // finite (and the caller rejects such views, but old files may contain
+    // them).
+    auto forEachStep = [](double lo, double hi, double step, auto &&fn) {
+        if (!(step > 0.0) || !(hi > lo) || !std::isfinite(step))
+            return;
+        double v = std::ceil(lo / step) * step;
+        if (!std::isfinite(v))
+            return;
+        for (int i = 0; i < 4096; ++i) {
+            if (!(v <= hi + step * 1e-6))
+                break;
+            if (v >= lo - step * 1e-6)
+                fn(v);
+            const double next = v + step;
+            if (!(next > v))
+                break;
+            v = next;
+        }
+    };
     const bool axisXVisible = ymin <= 0.0 && ymax >= 0.0;
     const bool axisYVisible = xmin <= 0.0 && xmax >= 0.0;
 
@@ -245,16 +280,16 @@ void drawGraph(HDC dc, int w, int h, const GraphDoc &doc,
             SetTextAlign(dc, TA_CENTER | TA_TOP);
         }
     } else if (doc.grid) {
-        for (double x = std::ceil(xmin / sx) * sx; x <= xmax + sx * 1e-6; x += sx) {
+        forEachStep(xmin, xmax, sx, [&](double x) {
             const int px = mapX(x, xmin, xmax, w);
             MoveToEx(dc, px, 0, nullptr);
             LineTo(dc, px, h);
-        }
-        for (double y = std::ceil(ymin / sy) * sy; y <= ymax + sy * 1e-6; y += sy) {
+        });
+        forEachStep(ymin, ymax, sy, [&](double y) {
             const int py = mapY(y, ymin, ymax, h);
             MoveToEx(dc, 0, py, nullptr);
             LineTo(dc, w, py);
-        }
+        });
     }
     if (!doc.polar && doc.axes) {
         SelectObject(dc, axisPen);
@@ -272,9 +307,9 @@ void drawGraph(HDC dc, int w, int h, const GraphDoc &doc,
     if (!doc.polar && doc.ticks) {
         char label[64];
         SelectObject(dc, tickPen);
-        for (double x = std::ceil(xmin / sx) * sx; x <= xmax + sx * 1e-6; x += sx) {
+        forEachStep(xmin, xmax, sx, [&](double x) {
             if (std::fabs(x) < sx * 1e-6)
-                continue;
+                return;
             const int px = mapX(x, xmin, xmax, w);
             int py = axisXVisible ? mapY(0.0, ymin, ymax, h) : h - 1;
             MoveToEx(dc, px, py - 4, nullptr);
@@ -282,11 +317,11 @@ void drawGraph(HDC dc, int w, int h, const GraphDoc &doc,
             std::snprintf(label, sizeof(label), "%.4g", x);
             TextOutA(dc, px, axisXVisible ? py + 6 : py - 18,
                      label, int(std::strlen(label)));
-        }
+        });
         SetTextAlign(dc, (axisYVisible ? TA_RIGHT : TA_LEFT) | TA_TOP);
-        for (double y = std::ceil(ymin / sy) * sy; y <= ymax + sy * 1e-6; y += sy) {
+        forEachStep(ymin, ymax, sy, [&](double y) {
             if (std::fabs(y) < sy * 1e-6)
-                continue;
+                return;
             const int py = mapY(y, ymin, ymax, h);
             int px = axisYVisible ? mapX(0.0, xmin, xmax, w) : 0;
             MoveToEx(dc, px - 4, py, nullptr);
@@ -299,7 +334,7 @@ void drawGraph(HDC dc, int w, int h, const GraphDoc &doc,
                 labelY = h - 14;
             TextOutA(dc, axisYVisible ? px - 7 : 7, labelY,
                      label, int(std::strlen(label)));
-        }
+        });
     }
     SetTextAlign(dc, oldAlign);
 
@@ -550,7 +585,7 @@ void GraphCanvas::zoomAt(int px, int py, double factor) {
     if (doc->polar) {
         if (!zoomPolarScope(*doc, factor))
             return;
-        layers.clear();
+        doc->modified = true;
         invalidate();
         notifyViewChanged();
         return;
@@ -564,7 +599,8 @@ void GraphCanvas::zoomAt(int px, int py, double factor) {
     const double nymin = y + (doc->ymin - y) * factor;
     const double nymax = y + (doc->ymax - y) * factor;
     if (!std::isfinite(nxmin) || !std::isfinite(nxmax) ||
-        !std::isfinite(nymin) || !std::isfinite(nymax))
+        !std::isfinite(nymin) || !std::isfinite(nymax) ||
+        !spanUsable(nxmin, nxmax) || !spanUsable(nymin, nymax))
         return;
     const double spanX = nxmax - nxmin;
     const double spanY = nymax - nymin;
@@ -573,7 +609,7 @@ void GraphCanvas::zoomAt(int px, int py, double factor) {
         return;
     doc->xmin = nxmin; doc->xmax = nxmax;
     doc->ymin = nymin; doc->ymax = nymax;
-    layers.clear();
+    doc->modified = true;
     invalidate();
     notifyViewChanged();
 }
@@ -657,11 +693,17 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
             const double fx = double(GET_X_LPARAM(lp)) / double(w);
             const double fy = double(GET_Y_LPARAM(lp)) / double(h);
             if (doc->polar) {
-                const double rmax = polarRMax(*doc);
-                const double rmin = polarRMin(*doc, rmax);
-                double start = 0.0, span = 360.0;
-                polarThetaScope(*doc, start, span);
-                cursorHook(start + fx * span, rmin + fy * (rmax - rmin), true);
+                // The plot maps r*cos(theta), r*sin(theta) into the fitted
+                // Cartesian box, so the pointer's polar coordinates are the
+                // polar coordinates of that Cartesian point -- not a linear
+                // interpolation between the configured theta/r limits.
+                const PolarProjection proj = computeProjection(*doc, w, h);
+                const double wx = proj.xmin + fx * (proj.xmax - proj.xmin);
+                const double wy = proj.ymax - fy * (proj.ymax - proj.ymin);
+                double theta = std::atan2(wy, wx) * 180.0 / kPi;
+                if (theta < 0.0)
+                    theta += 360.0;
+                cursorHook(theta, std::hypot(wx, wy), true);
             } else {
                 cursorHook(doc->xmin + fx * (doc->xmax - doc->xmin),
                            doc->ymax - fy * (doc->ymax - doc->ymin), true);
@@ -698,7 +740,7 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
                     doc->polarThetaMin = dragThetaMin_ + shiftT;
                     doc->polarThetaMax = dragThetaMax_ + shiftT;
                 }
-                layers.clear();
+                doc->modified = true;
                 invalidate();
                 notifyViewChanged();
                 return 0;
@@ -707,7 +749,7 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
             doc->xmax = dragXmax_ + shiftX;
             doc->ymin = dragYmin_ + shiftY;
             doc->ymax = dragYmax_ + shiftY;
-            layers.clear();
+            doc->modified = true;
             invalidate();
             notifyViewChanged();
         }

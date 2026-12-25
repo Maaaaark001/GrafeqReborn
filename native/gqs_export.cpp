@@ -52,9 +52,12 @@ std::string joinRecords(const std::string &a, const std::string &b) {
      value = sign * (mantissa / 2^64) * 2^exponent
    with the mantissa in [2^63, 2^64).  Writing a = f * 2^k with f in
    [0.5, 1) (std::frexp) gives k = exponent and mantissa = a * 2^(64-k). */
-std::string encodeFixed12(double value) {
-    if (!std::isfinite(value) || value == 0.0)
-        return std::string(12, '\0');
+bool encodeFixed12(double value, std::string &out) {
+    out.assign(12, '\0');
+    if (!std::isfinite(value))
+        return false;
+    if (value == 0.0)
+        return true;
     const bool negative = value < 0.0;
     const double a = std::fabs(value);
     int exponent = 0;
@@ -70,8 +73,11 @@ std::string encodeFixed12(double value) {
         mantissa = static_cast<std::uint64_t>(std::ldexp(a, 64 - exponent));
     }
     // The on-disk format stores a four-bit two's-complement exponent; the
-    // 0x20 bit of the flag byte marks a negative exponent.
-    exponent = exponent < -8 ? -8 : (exponent > 7 ? 7 : exponent);
+    // 0x20 bit of the flag byte marks a negative exponent.  Clamping here
+    // would silently change the number (a view of 1000 would reload as 125),
+    // so report the value as unrepresentable and let the caller fail.
+    if (exponent < -8 || exponent > 7)
+        return false;
     std::string s(12, '\0');
     if (negative)
         s[0] = char(std::uint8_t(0x40));
@@ -80,11 +86,16 @@ std::string encodeFixed12(double value) {
     s[3] = char(std::uint8_t(exponent & 0x0f));
     for (int i = 0; i < 8; ++i)
         s[4 + i] = char(std::uint8_t((mantissa >> (56 - 8 * i)) & 0xff));
-    return s;
+    out = s;
+    return true;
 }
 
-std::string encodeRange24(double lo, double hi) {
-    return encodeFixed12(lo) + encodeFixed12(hi);
+bool encodeRange24(double lo, double hi, std::string &out) {
+    std::string a, b;
+    if (!encodeFixed12(lo, a) || !encodeFixed12(hi, b))
+        return false;
+    out = a + b;
+    return true;
 }
 
 /* Colours are three big-endian 16-bit channels whose high byte is the 8-bit
@@ -178,6 +189,15 @@ bool exportGqsFile(const std::string &path,
         return false;
     }
 
+    std::string xRange, yRange;
+    if (!encodeRange24(view.xmin, view.xmax, xRange) ||
+        !encodeRange24(view.ymin, view.ymax, yRange)) {
+        if (error)
+            *error = "View range cannot be represented in the .gqs format "
+                     "(each bound must be 0 or about 0.002 to 128 in magnitude)";
+        return false;
+    }
+
     std::string body;
 
     for (std::size_t i = 0; i < relations.size(); ++i) {
@@ -202,9 +222,9 @@ bool exportGqsFile(const std::string &path,
         // GrafEq nests the view's axes inside a tag1/type2 "view kind" object;
         // the axis ranges live in its tag2 (domain) and tag3 (range) children.
         std::string axes = record(1, 13, std::string{char(1)});
-        std::string xAxis = record(1, 12, encodeRange24(view.xmin, view.xmax));
+        std::string xAxis = record(1, 12, xRange);
         xAxis = joinRecords(xAxis, record(2, 4, std::string{char(0), char('x')}));
-        std::string yAxis = record(1, 12, encodeRange24(view.ymin, view.ymax));
+        std::string yAxis = record(1, 12, yRange);
         yAxis = joinRecords(yAxis, record(2, 4, std::string{char(0), char('y')}));
         axes = joinRecords(axes, record(2, 2, object(xAxis)));
         axes = joinRecords(axes, record(3, 2, object(yAxis)));
@@ -215,8 +235,8 @@ bool exportGqsFile(const std::string &path,
         std::string extents = record(1, 4, std::string{char(1), char(0xc0)});
         extents = joinRecords(extents, record(2, 4, std::string{char(1), char(0xc0)}));
         extents = joinRecords(extents, record(3, 4, std::string{char(0), char(6)}));
-        extents = joinRecords(extents, record(4, 12, encodeRange24(view.xmin, view.xmax)));
-        extents = joinRecords(extents, record(5, 12, encodeRange24(view.ymin, view.ymax)));
+        extents = joinRecords(extents, record(4, 12, xRange));
+        extents = joinRecords(extents, record(5, 12, yRange));
         extents = joinRecords(extents, record(6, 3, std::string{char(1)}));
         extents = joinRecords(extents, record(7, 3, std::string{char(1)}));
         axes = joinRecords(axes, record(5, 2, object(extents)));

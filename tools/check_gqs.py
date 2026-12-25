@@ -87,6 +87,38 @@ def main():
         p = run([str(bad), '--print-view'], timeout=30)
         check(p.returncode != 0, 'a non-.gqs file is rejected')
 
+        # The classic format stores a four-bit exponent.  A view outside its
+        # range must be rejected, not silently rescaled on re-import.
+        wide = td / 'wide.gqjson'
+        wide.write_text(
+            '{"format":"gqjson","version":1,'
+            '"view":{"xmin":-1000,"xmax":1000,"ymin":-1000,"ymax":1000},'
+            '"relations":[{"expression":"y=sin(x)"}]}', encoding='utf-8')
+        widegqs = td / 'wide.gqs'
+        p = run([str(wide), '--save-gqs', str(widegqs)])
+        check(p.returncode != 0 and not widegqs.exists() and
+              'cannot be represented' in p.stderr,
+              'an unrepresentable .gqs view is rejected')
+
+        # Malformed view fields and a view spanning only one ULP must be
+        # rejected by the loader, not silently turned into a zero-width view.
+        malformed = td / 'malformed.gqjson'
+        malformed.write_text(
+            '{"format":"gqjson","version":1,'
+            '"view":{"xmin":"x","xmax":"y","ymin":0,"ymax":1},'
+            '"relations":[{"expression":"y=sin(x)"}]}', encoding='utf-8')
+        p = run([str(malformed), '--print-view'], timeout=30)
+        check(p.returncode != 0, 'malformed view fields are rejected')
+
+        tiny = td / 'tiny.gqjson'
+        tiny.write_text(
+            '{"format":"gqjson","version":1,'
+            '"view":{"xmin":100000000,"xmax":100000000.00000002,'
+            '"ymin":0,"ymax":1},'
+            '"relations":[{"expression":"y=sin(x)"}]}', encoding='utf-8')
+        p = run([str(tiny), '--print-view'], timeout=30)
+        check(p.returncode != 0, 'an ULP-wide view is rejected')
+
         # A corpus of classic .gqs files, when one is present.  Set GQS_CORPUS
         # to point at a folder of .gqs files; otherwise the example folder of
         # a default installation is tried.

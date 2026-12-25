@@ -94,5 +94,7 @@ that imported formula text never becomes invalid.
 
 `tools/check_binding.py` covers both modes, the trig-call power rule,
 `sin^2x`, unparenthesised arguments, factorial precedence and the
-structural-equality shortcut.  The other regression gates are listed in
-`tools/harness/README.md`.
+structural-equality shortcut.  The other regression gates are the
+`tools/check_*.py` scripts described in the README's Tests section and
+registered with CTest (syntax, multi-valued inverses, inverse domains,
+rational gcd/lcm, soundness, polar view and `.gqs` round-trip).

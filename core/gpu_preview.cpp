@@ -562,6 +562,15 @@ bool gpuPreview(const Relation &rel, const GpuPreviewOptions &opts,
         cs = sit->second;
         out.compile_ms = 0.0;
     } else {
+        // Every distinct expression compiles its own shader.  Editing an
+        // expression in a loop used to grow the process without bound; cap
+        // the cache and release the old shaders when it is full.
+        if (g_shared.shaders.size() >= 64) {
+            for (auto &entry : g_shared.shaders)
+                if (entry.second)
+                    entry.second->Release();
+            g_shared.shaders.clear();
+        }
         ID3DBlob *blob = compileShader(body, err);
         out.compile_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - tc0).count();

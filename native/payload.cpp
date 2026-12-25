@@ -17,7 +17,7 @@ constexpr int kPayloadId = 102;
 constexpr unsigned kFormatVersion = 1;
 // Bump when the packing format or the DLL set changes, so an old cache is
 // replaced instead of reused.
-constexpr wchar_t kCacheTag[] = L"1";
+constexpr wchar_t kCacheTag[] = L"2";
 
 struct Reader {
     const unsigned char *data = nullptr;
@@ -158,12 +158,21 @@ std::wstring prepare() {
             if (uncompress(out.data(), &outLen, raw.data(), uLong(e.packedSize)) != Z_OK ||
                 outLen != e.rawSize)
                 return std::wstring();
-            const std::wstring temp = target + L".tmp";
+            // Two instances starting together used to write the same .tmp
+            // file and one could delete the other's in-progress copy.
+            const std::wstring temp =
+                target + L".tmp." + std::to_wstring(GetCurrentProcessId());
             if (!writeFile(temp, out))
                 return std::wstring();
-            if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            if (!MoveFileExW(temp.c_str(), target.c_str(), 0)) {
+                // Another instance may have published the same DLL between
+                // our existence check and the rename.  That is success; the
+                // existing file is the same payload.
+                if (!fileExists(target)) {
+                    DeleteFileW(temp.c_str());
+                    return std::wstring();
+                }
                 DeleteFileW(temp.c_str());
-                return std::wstring();
             }
         } else {
             if (!in.skip(e.packedSize))

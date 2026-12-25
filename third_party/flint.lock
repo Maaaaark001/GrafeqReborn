@@ -1,0 +1,16 @@
+# Tested dependency set for the embedded-DLL build.
+# MSYS2 UCRT64 package versions: FLINT 3.6.0, OpenBLAS 0.3.34,
+# GMP 6.3.0, MPFR 4.2.2, zlib 1.3.2, winpthreads 14.0.0,
+# GCC runtime 16.2.0.  Paths are relative to third_party/flint-ucrt64.
+#
+# tools/bootstrap_flint.sh verifies every entry after copying.  If MSYS2
+# has moved on and a hash differs, set GQ_ALLOW_UNPINNED=1 to accept the
+# installed build and update this file.
+file bin/libflint-24.dll 97c6b46b1031f9d03f71b44d4414c0d39ea8387d5665498fcb4bdfc72f287c52
+file bin/libgmp-10.dll c2567ccf3f410c3411ba7cd4b7ba14f393a0e70a1d0c0593297df6706b5fba96
+file bin/libmpfr-6.dll b881beb5ed7e3413283ab94f24ab25cd47ed27127774867ae105642ff2fc2e47
+file bin/zlib1.dll 11cd91171765cd65f1c3362e3df67e5f5a618a6b88c8cdec899b802eaf1c7b0d
+file bin/libwinpthread-1.dll bbe82da090a3a135eb4209466142e28e97fc9d61d8d4070a8585cbc8a15ab970
+file bin/libgcc_s_seh-1.dll 791ebf66e99c7c1b4ed3666468cec45a0172b4c8942ac6c84c3e9cab3e1b5270
+file lib/libflint.dll.a f07b08152aa86966b4b240f0cbb3aa541e9345d37a50475863abfe2ad9ff05de
+tree include/flint 5e124af61c8b9bdf107ac7020c00901d1232976d47511882c2bfd1a587ab5475

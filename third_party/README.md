@@ -20,8 +20,11 @@ tools/bootstrap_flint.sh
 The script runs `pacman -S --needed mingw-w64-ucrt-x86_64-flint
 mingw-w64-ucrt-x86_64-openblas` (MSYS2 at `/c/msys64` by default; override
 with `MSYS2_ROOT`), copies the headers, import libraries, DLLs and package
-licenses into `third_party/`, and prints the versions it installed.  The
-versions this project was tested against are recorded in
+licenses into `third_party/`, verifies every copied file against
+`third_party/flint.lock`, and prints the versions it installed.  If MSYS2 has
+moved on and a hash differs, the script stops with the expected and actual
+digests; set `GQ_ALLOW_UNPINNED=1` only after checking that the new build is
+compatible.  The versions this project was tested against are also recorded in
 `THIRD_PARTY_NOTICES.md` (FLINT 3.6.0, OpenBLAS 0.3.34).
 
 CMake fails at configure time with a clear message if the headers are missing
@@ -32,7 +35,8 @@ a FLINT install somewhere else, pass `-DFLINT_LOCAL=<prefix>`.
 
 `third_party/flint-static/lib/libflint.a` (plus static GMP/MPFR/zlib from the
 same MSYS2 tree) produces the small self-contained executables and is selected
-by default (`GQ_FLINT_STATIC=ON`).  It was built from the FLINT 3.6.0 source
+with `-DGQ_FLINT_STATIC=ON`; the default is the embedded-DLL layout used by the
+release.  The archive is not committed and is built from the FLINT 3.6.0 source
 with:
 
 ```text

@@ -89,8 +89,9 @@ Requirements:
 - Python 3 at configure time (it packs the runtime payload and the delay-load
   import library; nothing at run time needs it).
 - FLINT/Arb.  The binary tree under `third_party/flint-ucrt64` is not committed;
-  fetch it once with `tools/bootstrap_flint.sh` (MSYS2 `pacman`, pinned
-  versions in `THIRD_PARTY_NOTICES.md`), or pass `-DFLINT_LOCAL=<prefix>`.
+  fetch it once with `tools/bootstrap_flint.sh` (MSYS2 `pacman`; the tested
+  versions and file hashes are pinned in `third_party/flint.lock`), or pass
+  `-DFLINT_LOCAL=<prefix>`.
 
 ```bash
 tools/bootstrap_flint.sh
@@ -112,7 +113,7 @@ Build options:
 
 | Option | Default | Effect |
 |---|---|---|
-| `GQ_FLINT_STATIC` | `ON` | Link the static FLINT from `third_party/flint-static/lib/libflint.a`: one self-contained executable, about 12 MB.  Configure fails with a clear message if the archive is missing; use `-DGQ_FLINT_STATIC=OFF` for the embedded-DLL build.  The published release uses the DLL build, because FLINT, GMP and MPFR are LGPL-3.0-or-later and a separate DLL keeps them replaceable (see `docs/LICENSING.md`). |
+| `GQ_FLINT_STATIC` | `OFF` | Link the static FLINT from `third_party/flint-static/lib/libflint.a`: one self-contained executable, about 12 MB.  Configure fails with a clear message if the archive is missing.  The default (`OFF`) is the embedded-DLL build, because FLINT, GMP and MPFR are LGPL-3.0-or-later and a separate DLL keeps them replaceable (see `docs/LICENSING.md`); it is also what `tools/bootstrap_flint.sh` provisions and what the published release uses. |
 | `GQ_SINGLE_FILE` | `ON` | With `GQ_FLINT_STATIC=OFF`, embed the runtime DLLs as a resource and unpack them to `%LOCALAPPDATA%\GrafeqReborn\lib` on first run.  With `OFF` the DLLs are copied next to the executables instead. |
 | `BUILD_TESTING` | `ON` | Register the regression tests with CTest (see below). |
 
@@ -231,13 +232,14 @@ ctest --test-dir build --output-on-failure
 ```
 
 The CTest suite runs two compiled tests (`tests/test_abi.c` and
-`tests/test_polar_zoom.cpp`) and eight end-to-end checks: syntax, binding
+`tests/test_polar_zoom.cpp`) and nine end-to-end checks: syntax, binding
 modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
 invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
 pixel, a timeout is respected, non-ASCII paths work, deep nesting and
 out-of-range literals are rejected, and the fast interval path agrees with the
-Arb-only path pixel for pixel), the polar viewport and classic `.gqs`
-import/export.  The scripts need only the Python standard library.
+Arb-only path pixel for pixel), the polar viewport, classic `.gqs`
+import/export, and `tools/check_runtime.py` (the runtime DLL closure matches
+the build layout).  The scripts need only the Python standard library.
 
 Run one by hand with:
 
@@ -331,8 +333,8 @@ the DLL build.
   `gendef`、`dlltool`。
 - 配置阶段需要 Python 3（用于打包运行时 payload 和延迟加载导入库，运行期不需要）。
 - FLINT/Arb：`third_party/flint-ucrt64` 下的二进制不入库；首次运行
-  `tools/bootstrap_flint.sh` 用 MSYS2 `pacman` 拉取（版本见
-  `THIRD_PARTY_NOTICES.md`），或用 `-DFLINT_LOCAL=<prefix>` 指向已有安装。
+  `tools/bootstrap_flint.sh` 用 MSYS2 `pacman` 拉取（测试过的版本和文件哈希
+  固定在 `third_party/flint.lock`），或用 `-DFLINT_LOCAL=<prefix>` 指向已有安装。
 
 ```bash
 tools/bootstrap_flint.sh
@@ -354,7 +356,7 @@ ctest --test-dir build --output-on-failure
 
 | 选项 | 默认 | 作用 |
 |---|---|---|
-| `GQ_FLINT_STATIC` | `ON` | 静态链接 `third_party/flint-static/lib/libflint.a`：单文件、约 12 MB、不落地。缺少该库时配置阶段直接报错；要用内嵌 DLL 方案请设 `-DGQ_FLINT_STATIC=OFF`。 |
+| `GQ_FLINT_STATIC` | `OFF` | 静态链接 `third_party/flint-static/lib/libflint.a`：单文件、约 12 MB、不落地。缺少该库时配置阶段直接报错。默认 `OFF` 为内嵌 DLL 方案（`tools/bootstrap_flint.sh` 准备的就是这套，发布版也使用它）：FLINT、GMP、MPFR 为 LGPL-3.0-or-later，独立 DLL 让用户可替换，见 `docs/LICENSING.md`。 |
 | `GQ_SINGLE_FILE` | `ON` | 在 `GQ_FLINT_STATIC=OFF` 时把运行时 DLL 作为资源嵌入，首次运行时解包到 `%LOCALAPPDATA%\GrafeqReborn\lib`；设为 `OFF` 则把 DLL 复制到可执行文件旁边。 |
 | `BUILD_TESTING` | `ON` | 用 CTest 注册回归测试（见下）。 |
 
@@ -466,10 +468,11 @@ ctest --test-dir build --output-on-failure
 ```
 
 CTest 包含两个编译测试（`tests/test_abi.c` 与 `tests/test_polar_zoom.cpp`）
-和八个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
+和九个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
 可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
 超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝，以及双精度快速路径与
-纯 Arb 路径逐像素一致）、极坐标视口，以及经典 `.gqs` 导入导出。脚本只用 Python 标准库。
+纯 Arb 路径逐像素一致）、极坐标视口、经典 `.gqs` 导入导出，以及
+`tools/check_runtime.py`（运行时 DLL 闭包与构建布局一致）。脚本只用 Python 标准库。
 
 单独运行：
 

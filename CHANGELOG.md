@@ -1,5 +1,77 @@
 # Changelog
 
+## Unreleased
+
+### Correctness
+
+- Constant folding now uses exact rational arithmetic and only replaces a
+  subtree when the result is exactly representable as a double.  A decimal
+  literal such as `0.3333333333` is no longer promoted to `1/3`, so a
+  negative base does not silently take the odd-root branch; written rational
+  exponents such as `1/3` and `2/6` keep it.  Transcendental constants are
+  left to the interval engine instead of being rounded to a double.
+- Integer-exponent guards compare the FLINT numerator with `fmpz_cmpabs`
+  instead of narrowing it to `long`; huge exponents no longer turn into a
+  long computation or signed-overflow undefined behaviour.
+- Associative chains (`x*x*...`, `x+x+...`) are height-checked like nested
+  syntax, so the parser's depth limit cannot be bypassed by a long flat
+  expression.
+- Exact rational classification is size-bounded, so nested constant powers
+  cannot make parsing allocate unbounded integers.
+- Progressive-render stats respect the caller's `struct_size` on every
+  callback and final write (the ABI's append-only promise).
+- The worker shutdown flags are atomic; the UI thread and the render threads
+  no longer race on a plain `bool` during shutdown.
+- Grid and tick painting iterates with a bounded, progress-checked loop, and
+  views narrower than 16 ULPs of their coordinates are rejected on load, on
+  Apply and on zoom.  A view such as `1e8 .. 1e8+1.5e-8` no longer freezes the
+  UI.
+- Loading a `.gqjson` validates the view and display fields, rejects invalid
+  bounds without changing the current document, and only switches the
+  process-wide binding mode after validation.  `.gqjson` saves use 17
+  significant digits, so zoomed views round-trip exactly.
+- Classic `.gqs` export refuses view ranges the four-bit exponent cannot
+  represent instead of clamping them (1000 used to reload as 125).
+- Payload extraction uses a per-process temporary name and treats a lost
+  rename race as success; two instances can start together safely.
+
+### UI
+
+- New, Open, Import GrafEq and loading a built-in example ask before
+  discarding unsaved changes.  Loading an example resets the document path
+  and binding mode instead of inheriting them from the previously open file.
+- Mouse pan and wheel zoom mark the document modified, like the keyboard and
+  view-field paths.
+- Pan/zoom reuses the RGBA layer buffers and no longer clears the canvas
+  before each new frame, removing the worst of the gesture flicker.
+- Enter in the expression field applies it, Delete in the relation list
+  removes the selected relation, and Ctrl+Shift+S opens Save As.
+- The status line says *not fully proven* while pixels remain, counts
+  uncertain *layer-pixels* (the sum over relations), and uses plain-language
+  stop reasons (time limit, detail limit, pixel limit).
+- The polar hover readout now reports the polar coordinates of the plotted
+  Cartesian point instead of a linear interpolation of the configured
+  theta/r limits.
+- File dialogs accept long paths (32K-character buffer).
+- The GPU preview shader cache is capped and releases old shaders.
+
+### Build, packaging and licensing
+
+- `GQ_FLINT_STATIC` now defaults to `OFF` (the embedded-DLL layout that
+  `tools/bootstrap_flint.sh` provisions and the release uses); the static
+  layout remains available explicitly.  `MSYS_UCRT` is a cache path that
+  follows `MSYS2_ROOT`.
+- Bootstrap verifies the tested FLINT/GMP/MPFR/zlib/winpthreads/GCC-runtime
+  files against `third_party/flint.lock`, copies every runtime DLL including
+  `zlib1.dll` and `libgcc_s_seh-1.dll`, and refreshes all license texts.
+- Packaging checks the runtime DLL closure for the active layout, includes
+  side-by-side DLLs and `BUILD-INFO.txt`, and writes deterministic zip entries.
+- CTest has eleven entries; the new `check_runtime` test verifies the DLL
+  closure of the current layout.  `-DGQ_SINGLE_FILE=ON` now fails at configure
+  time if `gendef`/`dlltool` are missing.
+- Added `SOURCE-OFFER.md` for the LGPL Corresponding Source, fixed the
+  `LICENSES/` paths in the shipped notices and added `.gitattributes`.
+
 ## 1.0.0 — 2026-12-26
 
 First public release.

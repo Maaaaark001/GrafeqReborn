@@ -2,6 +2,24 @@ cmake_minimum_required(VERSION 3.20)
 project(GrafeqReborn VERSION 1.0.0 LANGUAGES C CXX)
 enable_language(RC)
 
+find_package(Git QUIET)
+set(GQ_SOURCE_REVISION "unknown")
+if(GIT_FOUND)
+  execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE _gq_revision OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET RESULT_VARIABLE _gq_revision_result)
+  if(_gq_revision_result EQUAL 0)
+    set(GQ_SOURCE_REVISION "${_gq_revision}")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" diff-index --quiet HEAD --
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      RESULT_VARIABLE _gq_dirty)
+    if(NOT _gq_dirty EQUAL 0)
+      string(APPEND GQ_SOURCE_REVISION "-dirty")
+    endif()
+  endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -11,15 +29,21 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(GQ_SINGLE_FILE "Embed the FLINT runtime inside the executables" ON)
-# Default: link the static FLINT when third_party/flint-static holds one.
-# GQ_FLINT_STATIC=OFF selects the embedded-DLL build instead; both choices are
-# explicit so the produced binary shape does not depend on which files happen
-# to exist on the build machine.
-option(GQ_FLINT_STATIC "Link FLINT from third_party/flint-static/lib/libflint.a" ON)
+# Default: the embedded-DLL build, which is what tools/bootstrap_flint.sh
+# provisions and what the published release uses.  The fully static build
+# needs a separately built third_party/flint-static/lib/libflint.a and must be
+# requested explicitly with -DGQ_FLINT_STATIC=ON.
+option(GQ_FLINT_STATIC "Link FLINT from third_party/flint-static/lib/libflint.a" OFF)
 set(GQ_FLINT_STATIC_LIB
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flint-static/lib/libflint.a")
 
-set(MSYS_UCRT "C:/msys64/ucrt64")
+if(DEFINED ENV{MSYS2_ROOT} AND NOT "$ENV{MSYS2_ROOT}" STREQUAL "")
+  file(TO_CMAKE_PATH "$ENV{MSYS2_ROOT}/ucrt64" _gq_default_ucrt)
+else()
+  set(_gq_default_ucrt "C:/msys64/ucrt64")
+endif()
+set(MSYS_UCRT "${_gq_default_ucrt}" CACHE PATH
+    "MSYS2 UCRT64 toolchain prefix (headers, import libraries, static archives)")
 set(FLINT_LOCAL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flint-ucrt64"
     CACHE PATH "FLINT/Arb prefix (include/, lib/, bin/)")
 list(PREPEND CMAKE_PREFIX_PATH "${MSYS_UCRT}")
@@ -73,8 +97,20 @@ set(GQ_RUNTIME_DLLS
   "${FLINT_LOCAL}/bin/libmpfr-6.dll"
   "${FLINT_LOCAL}/bin/zlib1.dll"
   "${FLINT_LOCAL}/bin/libwinpthread-1.dll"
+  "${FLINT_LOCAL}/bin/libgcc_s_seh-1.dll"
   "${GQ_STUB_DLL}"
 )
+
+if(NOT GQ_FLINT_STATIC)
+  foreach(_dll IN LISTS GQ_RUNTIME_DLLS)
+    if(NOT _dll STREQUAL "${GQ_STUB_DLL}" AND NOT EXISTS "${_dll}")
+      message(FATAL_ERROR
+        "Runtime DLL not found: ${_dll}\n"
+        "Run tools/bootstrap_flint.sh (see third_party/README.md), or pass\n"
+        "-DFLINT_LOCAL=<prefix> pointing at a complete FLINT/Arb install.")
+    endif()
+  endforeach()
+endif()
 
 set(GQ_CORE_SOURCES
   core/parser.cpp
@@ -97,6 +133,30 @@ target_link_libraries(gqcore PUBLIC d3d11 d3dcompiler dxgi)
 # Single-file payload: the DLLs, deflated, as one resource.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(GQ_PAYLOAD_BIN "${CMAKE_BINARY_DIR}/payload.bin")
+if(GQ_FLINT_STATIC)
+  set(GQ_LAYOUT "static")
+elseif(GQ_SINGLE_FILE)
+  set(GQ_LAYOUT "embedded")
+else()
+  set(GQ_LAYOUT "side-by-side")
+endif()
+file(RELATIVE_PATH GQ_PAYLOAD_REL "${CMAKE_CURRENT_SOURCE_DIR}" "${GQ_PAYLOAD_BIN}")
+file(RELATIVE_PATH GQ_STUB_DIR_REL "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/stub")
+set(GQ_BUILD_INFO "${CMAKE_CURRENT_BINARY_DIR}/BUILD-INFO.txt")
+set(_gq_build_info
+  "GrafeqReborn ${PROJECT_VERSION}\nlayout: ${GQ_LAYOUT}\nbuild-type: ${CMAKE_BUILD_TYPE}\ncompiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\ngenerator: ${CMAKE_GENERATOR}\nsource: ${GQ_SOURCE_REVISION}\n")
+if(GQ_LAYOUT STREQUAL "embedded")
+  string(APPEND _gq_build_info
+    "payload: ${GQ_PAYLOAD_REL}\nstub-dir: ${GQ_STUB_DIR_REL}\n")
+endif()
+if(GQ_LAYOUT STREQUAL "side-by-side" OR GQ_LAYOUT STREQUAL "embedded")
+  string(APPEND _gq_build_info "runtime-dlls:\n")
+  foreach(_dll IN LISTS GQ_RUNTIME_DLLS)
+    get_filename_component(_dll_name "${_dll}" NAME)
+    string(APPEND _gq_build_info "  ${_dll_name}\n")
+  endforeach()
+endif()
+file(WRITE "${GQ_BUILD_INFO}" "${_gq_build_info}")
 add_custom_command(
   OUTPUT "${GQ_PAYLOAD_BIN}"
   COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/make_payload.py"
@@ -114,7 +174,15 @@ file(WRITE "${GQ_PAYLOAD_RC}"
 set(GQ_FLINT_DELAYLIB "${CMAKE_BINARY_DIR}/libflint_delay.a")
 find_program(GQ_GENDEF gendef HINTS "${MSYS_UCRT}/bin")
 find_program(GQ_DLLTOOL dlltool HINTS "${MSYS_UCRT}/bin")
-if(GQ_SINGLE_FILE AND GQ_GENDEF AND GQ_DLLTOOL)
+if(GQ_SINGLE_FILE AND NOT GQ_FLINT_STATIC AND (NOT GQ_GENDEF OR NOT GQ_DLLTOOL))
+  message(FATAL_ERROR
+    "GQ_SINGLE_FILE=ON needs both gendef and dlltool to build the delay-load\n"
+    "import library for libflint-24.dll, but they were not found under\n"
+    "${MSYS_UCRT}/bin.  Install the MSYS2 mingw-w64-ucrt-x86_64-tools package,\n"
+    "pass -DGQ_GENDEF=<path> -DGQ_DLLTOOL=<path>, or configure with\n"
+    "-DGQ_SINGLE_FILE=OFF for the side-by-side DLL layout.")
+endif()
+if(GQ_SINGLE_FILE AND NOT GQ_FLINT_STATIC)
   set(GQ_FLINT_DEF "${CMAKE_BINARY_DIR}/libflint-24.def")
   add_custom_command(
     OUTPUT "${GQ_FLINT_DELAYLIB}"
@@ -153,6 +221,7 @@ function(gq_embed_runtime target)
     return()
   endif()
   if(NOT GQ_SINGLE_FILE)
+    target_link_options(${target} PRIVATE -static-libgcc -static-libstdc++)
     target_link_libraries(${target} PRIVATE flint)
     return()
   endif()
@@ -225,6 +294,7 @@ add_custom_target(dist
   COMMAND ${CMAKE_COMMAND} -E make_directory "${RELEASE_DIR}"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "$<TARGET_FILE:GrafeqReborn>" "$<TARGET_FILE:gqcli>"
+    "${GQ_BUILD_INFO}"
     "${RELEASE_DIR}"
   DEPENDS GrafeqReborn gqcli
   VERBATIM
@@ -272,4 +342,21 @@ if(BUILD_TESTING)
   add_test(NAME check_gqs
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_gqs.py
                    $<TARGET_FILE:GrafeqReborn>)
+  if(GQ_FLINT_STATIC)
+    add_test(NAME check_runtime
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_runtime.py
+                     --static $<TARGET_FILE:GrafeqReborn> $<TARGET_FILE:gqcli>)
+  elseif(GQ_SINGLE_FILE)
+    add_test(NAME check_runtime
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_runtime.py
+                     --payload ${GQ_PAYLOAD_BIN}
+                     --search ${CMAKE_BINARY_DIR}/stub
+                     --search ${FLINT_LOCAL}/bin
+                     $<TARGET_FILE:GrafeqReborn> $<TARGET_FILE:gqcli>)
+  else()
+    add_test(NAME check_runtime
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_runtime.py
+                     --dir $<TARGET_FILE_DIR:gqcli>
+                     $<TARGET_FILE:GrafeqReborn> $<TARGET_FILE:gqcli>)
+  endif()
 endif()

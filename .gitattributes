@@ -1,0 +1,11 @@
+# Keep shell and Python helpers byte-identical across platforms.
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.gqjson text eol=lf
+*.gqs text eol=lf

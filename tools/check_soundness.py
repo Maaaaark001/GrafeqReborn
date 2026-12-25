@@ -76,6 +76,21 @@ def main():
         check(r.returncode == 0 and any(b > 0 for b in data),
               'odd root draws on negative x')
 
+        # 5b. A decimal approximation of 1/3 must not be promoted to the
+        #     rational 1/3, while an equal rational keeps the odd-root branch.
+        r, data = render_aa('y = x^0.3333333333', (-2, -1, -2, 0), 48, td)
+        check(r.returncode == 0 and all(b == 0 for b in data),
+              'decimal exponent is not promoted to a rational odd root')
+        r, data = render_aa('y = x^(2/6)', (-2, -1, -2, 0), 48, td)
+        check(r.returncode == 0 and any(b > 0 for b in data),
+              'equal rational exponent keeps the odd root')
+
+        # 5c. Constant folding must not replace a transcendental constant by
+        #     its nearest double: sin(2*pi) is 0, not a tiny negative number.
+        r, data = render_aa('sin(2*pi) < 0', (-1, 1, -1, 1), 32, td)
+        check(r.returncode == 0 and all(b == 0 for b in data),
+              'sin(2*pi) is not folded to a negative double')
+
         # 6. The timeout is a wall-clock budget, not a per-part allowance.
         t0 = time.monotonic()
         r = run(['render-aa', 'y=sin(1/x)', str(Path(td) / 'slow.png'),
@@ -97,6 +112,22 @@ def main():
         r = run(['parse', deep])
         check(r.returncode == 1 and 'nesting too deep' in (r.stderr + r.stdout),
               'deep nesting rejected cleanly')
+
+        # 8b. A flat associative chain builds a left-deep tree without
+        #     recursive descent; the height check must still reject it.
+        chain = '*'.join(['x'] * 1000) + ' = 1'
+        r = run(['parse', chain])
+        check(r.returncode == 1 and 'nesting too deep' in (r.stderr + r.stdout),
+              'flat associative chain rejected cleanly')
+
+        # 8c. A huge exponent must not be narrowed to 32 bits and handed to
+        #     the exact power code (it used to spin for minutes).
+        try:
+            r = run(['parse', 'x^(2^4294967296) = 1'], timeout=10)
+            ok = r.returncode == 0
+        except subprocess.TimeoutExpired:
+            ok = False
+        check(ok, 'huge integer exponent parses promptly')
 
         # 9. Out-of-range literals are errors, not infinities or zeros.
         r = run(['parse', 'y=1e999'])

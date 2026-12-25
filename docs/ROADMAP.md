@@ -1,6 +1,6 @@
 # GrafeqReborn — Engineering Roadmap
 
-Review of the C++20 Win32/GDI + MSYS2 UCRT64 codebase (12,102 lines of first-party C++).
+Review of the C++20 Win32/GDI + MSYS2 UCRT64 codebase (about 15k lines of first-party C/C++).
 Priorities are ordered by *risk to the product's core promise* (a pixel painted `true` is
 always proven) and then by cost/benefit. Every item names a file:line.
 
@@ -184,11 +184,14 @@ the top describes the current state and the CTest suite.
 | Relation helpers | `native/relation_utils.cpp` | 127 |
 | **Total** | | **12,102** |
 
-Docs: `README.md` 407 lines (bilingual), `docs/GRAMMAR.md` 118, `docs/ROADMAP.md` (this file).
+Docs: `README.md` (bilingual), `docs/GRAMMAR.md`, `docs/ROADMAP.md` (this file);
+line counts change often, so prefer searching for a symbol over these
+historical line references.
 
 ### Build output
 
-`release/GrafeqReborn.exe` 12,328,960 B (12.3 MB), `release/gqcli.exe` 11,863,040 B (11.9 MB).
+`release/GrafeqReborn.exe` and `release/gqcli.exe` are around 14 MB each in the
+embedded-DLL layout.
 Both are self-unpacking single-file builds: FLINT is delay-loaded through a generated
 import library (`CMakeLists.txt:100-108`) and the runtime DLLs ride along as a payload
 resource (`CMakeLists.txt:140-149`). A fully static FLINT variant exists
@@ -196,7 +199,7 @@ resource (`CMakeLists.txt:140-149`). A fully static FLINT variant exists
 
 ### What `tools/check_*.py` covers
 
-The suite now has ten CTest entries: two compiled tests (`test_abi`,
+The suite now has eleven CTest entries: two compiled tests (`test_abi`,
 `test_polar_zoom`) and the scripts below.  `check_soundness.py` asserts the
 soundness invariants, the AA coverage accounting and the timeout path;
 `check_gqs.py` covers the classic `.gqs` round trip and imports every
@@ -525,10 +528,10 @@ it, so a future schema change silently reinterprets old files.
 Fix: gate field reads on the parsed version, reject unknown major versions with a message,
 and add a `check_json.py` round-trip test to the `tools/` set. Effort **S**.
 
-### P2-6 — test coverage is behavioural but not invariant-based
+### P2-6 — test coverage is behavioural but not invariant-based (fixed; see Status above)
 
-Evidence: see Snapshot; 8 scripts, none registered with ctest, none asserting the P0-1
-invariant.
+Fixed: the scripts are registered with CTest and `check_soundness.py` asserts the
+P0-1 invariant, the timeout bound and the fast-path agreement.
 
 Fix: add (a) a `check_soundness.py` that renders a set of relations and asserts
 `pixels_true == count(alpha == 255)` and that no pixel has alpha > 0 unless a proof exists;
@@ -536,7 +539,7 @@ Fix: add (a) a `check_soundness.py` that renders a set of relations and asserts
 smoke test that calls every `gq_*` entry with a too-small buffer and expects a clean
 failure. Register all scripts with ctest. Effort **M**.
 
-### P2-7 — packaging is fragile in three specific ways
+### P2-7 — packaging is fragile in three specific ways (fixed; see Status above)
 
 Evidence: `CMakeLists.txt:100-108` hard-codes `libflint-24.dll` and needs `dlltool` +
 Python at configure time; `CMakeLists.txt:140-149` needs a delay-load import library

@@ -19,8 +19,10 @@ existing graph files.
 | GCC runtime | 16.2.0 | GPL-3.0-or-later with the GCC Runtime Library Exception | statically linked |
 | OpenBLAS | 0.3.34 | BSD-3-Clause | not redistributed |
 
-The full texts are in `third_party/flint-licenses/`.  The release archive
-also contains `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+The full texts are in `third_party/flint-licenses/` in this repository and in
+`LICENSES/` in the release archive.  The archive also contains `LICENSE`,
+`THIRD_PARTY_NOTICES.md` and `SOURCE-OFFER.md` (the written offer for the
+LGPL Corresponding Source).
 
 ### Compatibility
 
@@ -49,7 +51,10 @@ existing file there, so a user can drop in a modified, interface-compatible
 DLL and the next start uses it (the folder is version-tagged, so a new
 release unpacks into a fresh folder).
 
-The optional static build (`GQ_FLINT_STATIC=ON`) is useful for local
+The release's written offer for the Corresponding Source of FLINT, GMP and
+MPFR is in `SOURCE-OFFER.md`; it covers the unmodified MSYS2 package builds
+and points at their source locations.  The optional static build
+(`GQ_FLINT_STATIC=ON`) is useful for local
 single-file binaries.  If you redistribute a binary produced that way,
 LGPL-3.0 requires you to convey the corresponding source of FLINT, GMP and
 MPFR and give users a way to relink the application against a modified

@@ -12,6 +12,7 @@
 #include "examples.hpp"
 
 #include <commdlg.h>
+#include <commctrl.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -27,6 +28,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -346,7 +350,9 @@ std::condition_variable taskCv;
 std::deque<RenderTask> tasks;
 std::thread worker;
 bool workerStarted = false;
-bool workerStop = false;
+// Read from the render/cancel threads and written by the UI thread; an
+// atomic avoids a data race on the shutdown flag.
+std::atomic<bool> workerStop{false};
 
 // GPU previews run on their own worker.  They used to sit in the same FIFO
 // ahead of the rigorous jobs, so enabling the preview delayed the exact
@@ -356,7 +362,7 @@ std::condition_variable previewCv;
 std::deque<RenderTask> previewTasks;
 std::thread previewWorker;
 bool previewWorkerStarted = false;
-bool previewWorkerStop = false;
+std::atomic<bool> previewWorkerStop{false};
 
 // Progress frames are coalesced per (generation, layer): only the newest
 // frame is kept, and one posted notification drains the mailbox.  A 4K
@@ -528,18 +534,39 @@ void startRender() {
         if (rel.visible && rel.valid && !rel.expression.empty())
             visible.push_back(i);
     }
-    std::vector<Layer> initial;
-    initial.reserve(visible.size());
-    for (int index : visible) {
-        Layer layer;
-        layer.width = width;
-        layer.height = height;
-        layer.color = g.doc.relations[std::size_t(index)].color;
-        layer.visible = true;
-        layer.rgba.assign(std::size_t(width) * std::size_t(height) * 4, 0);
-        initial.push_back(std::move(layer));
+    // Reuse the layer buffers across renders (pan, zoom, a new preview pass).
+    // Reallocating and copying a full RGBA image per relation on every mouse
+    // event was a large part of the pan/zoom stutter.
+    bool reuse = g.canvas.layers.size() == visible.size();
+    if (reuse) {
+        for (std::size_t slot = 0; slot < visible.size(); ++slot) {
+            const Layer &layer = g.canvas.layers[slot];
+            if (layer.width != width || layer.height != height ||
+                layer.rgba.size() != std::size_t(width) * std::size_t(height) * 4 ||
+                layer.color != g.doc.relations[std::size_t(visible[slot])].color) {
+                reuse = false;
+                break;
+            }
+        }
     }
-    g.canvas.setLayers(std::move(initial));
+    if (reuse) {
+        for (Layer &layer : g.canvas.layers)
+            std::fill(layer.rgba.begin(), layer.rgba.end(), 0);
+        g.canvas.invalidate();
+    } else {
+        std::vector<Layer> initial;
+        initial.reserve(visible.size());
+        for (int index : visible) {
+            Layer layer;
+            layer.width = width;
+            layer.height = height;
+            layer.color = g.doc.relations[std::size_t(index)].color;
+            layer.visible = true;
+            layer.rgba.assign(std::size_t(width) * std::size_t(height) * 4, 0);
+            initial.push_back(std::move(layer));
+        }
+        g.canvas.setLayers(std::move(initial));
+    }
     g.previewShowing.assign(g.canvas.layers.size(), 0);
     g.rigorousShown.assign(g.canvas.layers.size(), 0);
     g.canvas.setRendering(true);
@@ -816,18 +843,31 @@ bool getDouble(HWND edit, double &out) {
     return end && *end == '\0' && std::isfinite(out);
 }
 
+// A view whose span is only a few ULPs of its coordinates makes every
+// arithmetic step a no-op (the grid and tick loops would never advance) and
+// cannot produce a meaningful picture.  Require at least 16 distinct doubles
+// across each axis.
+bool viewSpanUsable(double lo, double hi) {
+    if (!std::isfinite(lo) || !std::isfinite(hi) || !(hi > lo))
+        return false;
+    const double scale = std::max(std::fabs(lo), std::fabs(hi));
+    if (scale == 0.0)
+        return true;
+    const double ulp = std::nextafter(scale, std::numeric_limits<double>::infinity()) - scale;
+    return (hi - lo) >= 16.0 * ulp;
+}
+
 void applyViewControls() {
     double a, b, c, d;
     if (!getDouble(g.xmin, a) || !getDouble(g.xmax, b) ||
         !getDouble(g.ymin, c) || !getDouble(g.ymax, d) ||
-        !(b > a) || !(d > c)) {
+        !viewSpanUsable(a, b) || !viewSpanUsable(c, d)) {
         MessageBoxW(g.hwnd, L"View range must be four numbers with xmax > xmin and ymax > ymin.",
                     kTitle, MB_ICONERROR | MB_OK);
         return;
     }
     g.doc.xmin = a; g.doc.xmax = b; g.doc.ymin = c; g.doc.ymax = d;
     g.doc.modified = true;
-    g.canvas.layers.clear();
     g.canvas.invalidate();
     updateTitle();
     scheduleRender();
@@ -843,7 +883,6 @@ void resetView() {
         g.doc.polarThetaMax = 360.0;
     }
     g.doc.modified = true;
-    g.canvas.layers.clear();
     g.canvas.invalidate();
     updateViewControls();
     updateTitle();
@@ -855,7 +894,6 @@ void zoomView(double factor) {
         if (!gu::zoomPolarScope(g.doc, factor))
             return;
         g.doc.modified = true;
-        g.canvas.layers.clear();
         g.canvas.invalidate();
         g.canvas.setRendering(true);
         scheduleRender();
@@ -863,12 +901,15 @@ void zoomView(double factor) {
     }
     const double cx = (g.doc.xmin + g.doc.xmax) * 0.5;
     const double cy = (g.doc.ymin + g.doc.ymax) * 0.5;
-    g.doc.xmin = cx + (g.doc.xmin - cx) * factor;
-    g.doc.xmax = cx + (g.doc.xmax - cx) * factor;
-    g.doc.ymin = cy + (g.doc.ymin - cy) * factor;
-    g.doc.ymax = cy + (g.doc.ymax - cy) * factor;
+    const double nxmin = cx + (g.doc.xmin - cx) * factor;
+    const double nxmax = cx + (g.doc.xmax - cx) * factor;
+    const double nymin = cy + (g.doc.ymin - cy) * factor;
+    const double nymax = cy + (g.doc.ymax - cy) * factor;
+    if (!viewSpanUsable(nxmin, nxmax) || !viewSpanUsable(nymin, nymax))
+        return;
+    g.doc.xmin = nxmin; g.doc.xmax = nxmax;
+    g.doc.ymin = nymin; g.doc.ymax = nymax;
     g.doc.modified = true;
-    g.canvas.layers.clear();
     g.canvas.invalidate();
     updateViewControls();
     updateTitle();
@@ -1195,6 +1236,11 @@ void choosePageSetup() {
 
 bool saveJson(const std::string &path) {
     std::ostringstream out;
+    // Round-trip every double exactly: the default 6 significant digits
+    // collapsed a zoomed view such as 0.1000001..0.1000002 to a zero-width
+    // range.  The classic locale keeps the decimal separator stable.
+    out.imbue(std::locale::classic());
+    out << std::setprecision(17);
     out << "{\n"
         << "    \"format\": \"gqjson\",\n"
         << "    \"version\": 1,\n"
@@ -1248,14 +1294,24 @@ bool loadJson(const std::string &path, std::string &error) {
         return false;
     GraphDoc doc;
     if (const mj::Value *view = root.find("view"); view && view->isObject()) {
-        if (const mj::Value *v = view->find("xmin")) doc.xmin = v->number;
-        if (const mj::Value *v = view->find("xmax")) doc.xmax = v->number;
-        if (const mj::Value *v = view->find("ymin")) doc.ymin = v->number;
-        if (const mj::Value *v = view->find("ymax")) doc.ymax = v->number;
+        auto readBound = [&](const char *name, double &target) {
+            const mj::Value *v = view->find(name);
+            if (!v)
+                return true;
+            if (!v->isNumber() || !std::isfinite(v->number))
+                return false;
+            target = v->number;
+            return true;
+        };
+        if (!readBound("xmin", doc.xmin) || !readBound("xmax", doc.xmax) ||
+            !readBound("ymin", doc.ymin) || !readBound("ymax", doc.ymax)) {
+            error = "Invalid view bounds";
+            return false;
+        }
     }
     if (const mj::Value *disp = root.find("display"); disp && disp->isObject()) {
-        if (const mj::Value *v = disp->find("grid")) doc.grid = v->boolean;
-        if (const mj::Value *v = disp->find("polar")) doc.polar = v->boolean;
+        if (const mj::Value *v = disp->find("grid"); v && v->isBool()) doc.grid = v->boolean;
+        if (const mj::Value *v = disp->find("polar"); v && v->isBool()) doc.polar = v->boolean;
         if (const mj::Value *v = disp->find("polarRMin");
             v && v->isNumber() && std::isfinite(v->number) && v->number >= 0.0)
             doc.polarRMin = v->number;
@@ -1268,17 +1324,31 @@ bool loadJson(const std::string &path, std::string &error) {
         if (const mj::Value *v = disp->find("polarThetaMax");
             v && v->isNumber() && std::isfinite(v->number))
             doc.polarThetaMax = v->number;
-        if (const mj::Value *v = disp->find("axes")) doc.axes = v->boolean;
-        if (const mj::Value *v = disp->find("ticks")) doc.ticks = v->boolean;
-        if (const mj::Value *v = disp->find("uncertain")) doc.uncertain = v->boolean;
-        if (const mj::Value *v = disp->find("blendColors")) doc.blendColors = v->boolean;
-        if (const mj::Value *v = disp->find("bindingNormal")) doc.bindingNormal = v->boolean;
-        if (const mj::Value *v = disp->find("gpuPreview")) doc.gpuPreview = v->boolean;
+        if (const mj::Value *v = disp->find("axes"); v && v->isBool()) doc.axes = v->boolean;
+        if (const mj::Value *v = disp->find("ticks"); v && v->isBool()) doc.ticks = v->boolean;
+        if (const mj::Value *v = disp->find("uncertain"); v && v->isBool()) doc.uncertain = v->boolean;
+        if (const mj::Value *v = disp->find("blendColors"); v && v->isBool()) doc.blendColors = v->boolean;
+        if (const mj::Value *v = disp->find("bindingNormal"); v && v->isBool()) doc.bindingNormal = v->boolean;
+        if (const mj::Value *v = disp->find("gpuPreview"); v && v->isBool()) doc.gpuPreview = v->boolean;
         if (const mj::Value *v = disp->find("background"); v && v->isString())
             doc.background = parseColor(v->string, doc.background);
     }
+    if (!viewSpanUsable(doc.xmin, doc.xmax) ||
+        !viewSpanUsable(doc.ymin, doc.ymax)) {
+        error = "Invalid view bounds";
+        return false;
+    }
+    const mj::Value *rels = root.find("relations");
+    if (!rels || !rels->isArray() || rels->array.empty()) {
+        error = "No relations found in file";
+        return false;
+    }
+    // Only change the process-wide binding mode once the file is known to be
+    // structurally valid; a failed load must not change how the current
+    // document is parsed.
+    const int oldBindingMode = gq_get_binding_mode();
     gq_set_binding_mode(doc.bindingNormal ? 1 : 0);
-    if (const mj::Value *rels = root.find("relations"); rels && rels->isArray()) {
+    {
         for (const mj::Value &rv : rels->array) {
             if (!rv.isObject())
                 continue;
@@ -1287,7 +1357,7 @@ bool loadJson(const std::string &path, std::string &error) {
                 rel.expression = v->string;
             if (const mj::Value *v = rv.find("color"); v && v->isString())
                 rel.color = parseColor(v->string, rel.color);
-            if (const mj::Value *v = rv.find("visible"))
+            if (const mj::Value *v = rv.find("visible"); v && v->isBool())
                 rel.visible = v->boolean;
             rel.color = rel.color;
             std::string normalized, err, type;
@@ -1302,11 +1372,10 @@ bool loadJson(const std::string &path, std::string &error) {
         }
     }
     if (doc.relations.empty()) {
+        gq_set_binding_mode(oldBindingMode);
         error = "No relations found in file";
         return false;
     }
-    if (!(doc.xmax > doc.xmin) || !(doc.ymax > doc.ymin))
-        error = "Invalid view bounds";
     doc.path = path;
     doc.modified = false;
     g.doc = std::move(doc);
@@ -1335,6 +1404,11 @@ bool openGqs(const std::string &path, std::string &error) {
     if (view.present) {
         doc.xmin = view.xmin; doc.xmax = view.xmax;
         doc.ymin = view.ymin; doc.ymax = view.ymax;
+        if (!viewSpanUsable(doc.xmin, doc.xmax) ||
+            !viewSpanUsable(doc.ymin, doc.ymax)) {
+            error = "Invalid view bounds in the .gqs file";
+            return false;
+        }
     }
     doc.blendColors = view.blendColors;
     doc.bindingNormal = false;
@@ -1417,22 +1491,45 @@ std::string lowerExtension(const std::string &path) {
 
 std::wstring fileDialog(bool save, const wchar_t *filter, const wchar_t *defExt,
                         const std::wstring &initial) {
-    wchar_t buffer[MAX_PATH] = {};
+    // Long paths: the classic dialog limit of MAX_PATH is too small for
+    // deeply nested projects, so give the common dialog the extended buffer
+    // it supports.
+    std::vector<wchar_t> buffer(32768, L'\0');
     if (!initial.empty())
-        wcsncpy(buffer, initial.c_str(), MAX_PATH - 1);
+        wcsncpy(buffer.data(), initial.c_str(), buffer.size() - 1);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g.hwnd;
     ofn.lpstrFilter = filter;
-    ofn.lpstrFile = buffer;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFile = buffer.data();
+    ofn.nMaxFile = static_cast<DWORD>(buffer.size());
     ofn.lpstrDefExt = defExt;
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
     if (save)
         ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY;
     if (save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn))
-        return buffer;
+        return std::wstring(buffer.data());
     return {};
+}
+
+void doSave(bool saveAs);
+
+// Ask before replacing a document that has unsaved edits.  Returns false when
+// the user cancels, or when a Save they asked for did not complete.
+bool confirmDiscardChanges() {
+    if (!g.doc.modified)
+        return true;
+    const int r = MessageBoxW(g.hwnd,
+                              L"Save changes before continuing?", kTitle,
+                              MB_ICONQUESTION | MB_YESNOCANCEL);
+    if (r == IDCANCEL)
+        return false;
+    if (r == IDYES) {
+        doSave(false);
+        if (g.doc.modified)
+            return false;
+    }
+    return true;
 }
 
 void doOpen() {
@@ -1440,6 +1537,8 @@ void doOpen() {
         L"GrafeqReborn (*.gqjson)\0*.gqjson\0GrafEq graph (*.gqs;*.gqf)\0*.gqs;*.gqf\0All Files (*.*)\0*.*\0",
         L"gqjson", {});
     if (path.empty())
+        return;
+    if (!confirmDiscardChanges())
         return;
     std::string error;
     const std::string p = toUtf8(path);
@@ -1456,6 +1555,8 @@ void doImportGqs() {
         L"GrafEq graph (*.gqs;*.gqf)\0*.gqs;*.gqf\0All Files (*.*)\0*.*\0",
         L"gqs", {});
     if (path.empty())
+        return;
+    if (!confirmDiscardChanges())
         return;
     std::string error;
     if (!openGqs(toUtf8(path), error))
@@ -1492,6 +1593,16 @@ void doSave(bool saveAs) {
     }
     if (!saveJson(path))
         MessageBoxW(g.hwnd, L"Could not save graph.", kTitle, MB_ICONERROR | MB_OK);
+}
+
+// Start a fresh document: no path, standard binding, default view/display.
+// Callers that build a specific document (New, an example) add their content
+// after this, so nothing from the previously open file can leak through.
+void resetDocument() {
+    g.doc = GraphDoc{};
+    gq_set_binding_mode(1);
+    g.selected = 0;
+    g.canvas.layers.clear();
 }
 
 // ---- Export options: range, size and precision -------------------------
@@ -1915,17 +2026,16 @@ void doPrint() {
 }
 
 void doNew() {
-    g.doc = GraphDoc{};
-    gq_set_binding_mode(1);
+    if (!confirmDiscardChanges())
+        return;
+    resetDocument();
     RelationItem rel;
     rel.expression = "y = sin(x)";
     rel.type = "explicit_x";
     rel.color = kPalette[0];
     g.doc.relations.push_back(rel);
     g.doc.ymin = -8.0; g.doc.ymax = 8.0;
-    g.selected = 0;
     updateAllControls();
-    g.canvas.layers.clear();
     g.canvas.invalidate();
     scheduleRender();
 }
@@ -2105,6 +2215,9 @@ void layoutControls(int w, int h) {
         MoveWindow(g.canvas.hwnd, sidebarW + 1, 0, std::max(1, w - sidebarW - 1), avail, TRUE);
 }
 
+LRESULT CALLBACK editShortcutProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR,
+                                  DWORD_PTR);
+
 void createControls(HWND hwnd) {
     HINSTANCE inst = g.instance;
     auto add = [&](const wchar_t *cls, const wchar_t *text, DWORD style, int id) {
@@ -2195,6 +2308,8 @@ void createControls(HWND hwnd) {
         return TRUE;
     }, reinterpret_cast<LPARAM>(g.font));
     SendMessageW(g.list, LB_SETITEMHEIGHT, 0, ui::scalePx(ui::metrics().rowH));
+    SetWindowSubclass(g.edit, editShortcutProc, 1, 0);
+    SetWindowSubclass(g.list, editShortcutProc, 2, 0);
     ui::setPrimary(GetDlgItem(hwnd, IDC_BTN_APPLY), true);
     SendMessageW(GetDlgItem(hwnd, IDC_BTN_APPLY), WM_SETFONT,
                  WPARAM(ui::fontSemibold()), TRUE);
@@ -2282,22 +2397,36 @@ void updateRenderStatus() {
         for (int s : g.layerStop)
             if (stopSeverity(s) > stopSeverity(worst))
                 worst = s;
-        if (worst > 0)
-            reasonText = L" · stopped: " + toWide(gq_stop_reason_name(worst));
+        if (worst > 0) {
+            // Plain-language limits.  "Frontier exhausted" and "depth cap"
+            // describe the implementation, not what the user should do.
+            const wchar_t *why = L"detail limit reached";
+            switch (worst) {
+            case GQ_STOP_TIMEOUT: why = L"time limit reached"; break;
+            case GQ_STOP_DEPTH_CAP: why = L"detail limit reached"; break;
+            case GQ_STOP_LEAF_LIMIT: why = L"pixel limit reached"; break;
+            case GQ_STOP_TARGET_REACHED: why = L"target reached"; break;
+            case GQ_STOP_FRONTIER_EXHAUSTED: why = L"detail limit reached"; break;
+            default: break;
+            }
+            reasonText = L" · stopped: " + std::wstring(why);
+        }
     }
     wchar_t buf[512];
     if (showingApprox) {
         // The canvas is showing the point-sampled GPU preview; say so, and
         // keep the percentage next to it the rigorous interval figure.
         std::swprintf(buf, 512,
-                      L"%d relation(s) · approximate preview · rigorous %.3f%% resolved · %lld uncertain px%ls%ls",
+                      L"%d relation(s) · approximate preview · rigorous %.3f%% resolved · %lld uncertain layer-pixels%ls%ls",
                       int(g.canvas.layers.size()), coverage, uncertain,
                       g.pendingLayers > 0 ? L" · rendering..." : L"",
                       reasonText.c_str());
     } else {
         std::swprintf(buf, 512,
-                      L"%d relation(s) · %.3f%% resolved · %lld uncertain px%ls%ls",
-                      int(g.canvas.layers.size()), coverage, uncertain,
+                      L"%d relation(s) · %ls%.3f%% resolved · %lld uncertain layer-pixels%ls%ls",
+                      int(g.canvas.layers.size()),
+                      uncertain > 0 ? L"not fully proven · " : L"",
+                      coverage, uncertain,
                       g.pendingLayers > 0 ? L" · rendering..." : L"",
                       reasonText.c_str());
     }
@@ -2379,6 +2508,28 @@ void handleRenderOutput(RenderOutput *out) {
             updateRenderStatus();
         }
         delete out;
+}
+
+// Small keyboard affordances for the two text controls: Enter applies the
+// expression, Delete removes the selected relation.  Without this the edit
+// control beeped on Enter and Delete did nothing in the list box.
+LRESULT CALLBACK editShortcutProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                  UINT_PTR id, DWORD_PTR) {
+    if (msg == WM_KEYDOWN) {
+        if (hwnd == g.edit && wp == VK_RETURN) {
+            PostMessageW(g.hwnd, WM_COMMAND,
+                         MAKEWPARAM(IDC_BTN_APPLY, BN_CLICKED), 0);
+            return 0;
+        }
+        if (hwnd == g.list && (wp == VK_DELETE || wp == VK_BACK)) {
+            PostMessageW(g.hwnd, WM_COMMAND,
+                         MAKEWPARAM(IDC_BTN_REMOVE, BN_CLICKED), 0);
+            return 0;
+        }
+    }
+    if (msg == WM_NCDESTROY)
+        RemoveWindowSubclass(hwnd, editShortcutProc, id);
+    return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2642,8 +2793,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (code == CBN_SELCHANGE) {
                 const int idx = int(SendMessageW(g.examples, CB_GETCURSEL, 0, 0));
                 if (idx > 0 && idx <= int(sizeof(kBuiltinExamples) / sizeof(kBuiltinExamples[0]))) {
+                    if (!confirmDiscardChanges()) {
+                        SendMessageW(g.examples, CB_SETCURSEL, 0, 0);
+                        return 0;
+                    }
                     const BuiltinExample &ex = kBuiltinExamples[idx - 1];
-                    g.doc.relations.clear();
+                    resetDocument();
                     RelationItem rel;
                     rel.expression = ex.relation;
                     rel.color = kPalette[0];
@@ -2672,10 +2827,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                     g.doc.modified = true;
-                    g.selected = 0;
                     SendMessageW(g.examples, CB_SETCURSEL, 0, 0);
                     updateAllControls();
-                    g.canvas.layers.clear();
                     g.canvas.invalidate();
                     scheduleRender();
                 }
@@ -2973,6 +3126,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         {FCONTROL | FVIRTKEY, 'N', CMD_NEW},
         {FCONTROL | FVIRTKEY, 'O', CMD_OPEN},
         {FCONTROL | FVIRTKEY, 'S', CMD_SAVE},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'S', CMD_SAVEAS},
         {FCONTROL | FVIRTKEY, 'E', CMD_EXPORT},
         {FCONTROL | FVIRTKEY, 'P', CMD_PRINT},
         {FVIRTKEY, VK_ADD, CMD_ZOOMIN},
