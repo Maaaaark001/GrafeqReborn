@@ -160,6 +160,10 @@ relation renders as an empty canvas with no diagnostic.  Fix: reject
 
 ## Snapshot
 
+The line counts and build numbers in this section are from the review before
+the 2026-12-26 fix round; they are kept for history.  The *Status* section at
+the top describes the current state and the CTest suite.
+
 ### First-party C++ (lines)
 
 | Area | File | Lines |
@@ -192,6 +196,13 @@ resource (`CMakeLists.txt:140-149`). A fully static FLINT variant exists
 
 ### What `tools/check_*.py` covers
 
+The suite now has ten CTest entries: two compiled tests (`test_abi`,
+`test_polar_zoom`) and the scripts below.  `check_soundness.py` asserts the
+soundness invariants, the AA coverage accounting and the timeout path;
+`check_gqs.py` covers the classic `.gqs` round trip and imports every
+installed classic graph when one is present.  `check_wheel_stress.py` and
+`tools/harness/` stay interactive helpers and are not part of CTest.
+
 | Script | Scope |
 |---|---|
 | `check_binding.py` | compat vs normal function binding, factorial precedence |
@@ -200,14 +211,9 @@ resource (`CMakeLists.txt:140-149`). A fully static FLINT variant exists
 | `check_inverse_diamond.py` | inverse square/diamond domains and branches |
 | `check_multiinv.py` | multivalued-inverse rewriting (nested, inequalities, And/Or subtrees) |
 | `check_rational_gcd.py` | exact rational gcd/lcm arguments |
-| `check_gqs_export.py` | `.gqs` write→read round trip, fixed-point encoder |
-| `check_wheel_stress.py` | rapid mouse-wheel zoom does not crash the GUI |
-
-All are ad-hoc subprocess scripts that take an executable path; none is registered with
-CMake/ctest (`CMakeLists.txt` has no `enable_testing()`), none is run automatically, and
-`tools/harness/` holds scratch probes (`bench.py`, `shot.py`, `chk_png.py`, …) that are
-also not wired into the build. There is **no** test that asserts render soundness, the AA
-coverage accounting, the C ABI contract, or the timeout/cancellation path.
+| `check_soundness.py` | AA coverage, timeout, deep nesting, out-of-range literals, preview leaves |
+| `check_gqs.py` | `.gqs` write→read round trip, classic corpus import, non-ASCII paths |
+| `check_wheel_stress.py` | rapid mouse-wheel zoom does not crash the GUI (interactive) |
 
 ---
 

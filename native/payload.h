@@ -13,3 +13,14 @@ namespace payload {
 std::wstring prepare();
 
 } // namespace payload
+
+// C entry point so plain-C test programs can unpack the embedded runtime
+// before the first delay-loaded call.  Returns 1 when a payload was unpacked,
+// 0 for the side-by-side layout.
+#ifdef __cplusplus
+extern "C" {
+#endif
+int gq_payload_prepare(void);
+#ifdef __cplusplus
+}
+#endif

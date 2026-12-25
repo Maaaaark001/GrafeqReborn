@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Unpacks the embedded runtime DLLs when built with GQ_FLINT_STATIC=OFF. */
+int gq_payload_prepare(void);
+
 static int checks = 0;
 static int passed = 0;
 
@@ -17,6 +20,7 @@ static void check(int cond, const char *name) {
 }
 
 int main(void) {
+    gq_payload_prepare();
     check(gq_abi_version() == GQ_ABI_VERSION, "abi version matches header");
 
     unsigned char buf[4 * 4 * 4];

@@ -77,15 +77,16 @@ bool writeFile(const std::wstring &path, const std::vector<unsigned char> &bytes
     return ok;
 }
 
-// True when `path` already holds `size` bytes, i.e. an earlier run unpacked
-// the same payload.
-bool fileHasSize(const std::wstring &path, std::uint32_t size) {
+// True when `path` already exists, i.e. an earlier run unpacked it.
+// Existing files are deliberately left alone: the runtime DLLs are separate
+// libraries and a user may replace one with a modified build (see
+// docs/LICENSING.md).  The cache directory is version-tagged, so a new payload
+// lands in a fresh directory instead of being overwritten.
+bool fileExists(const std::wstring &path) {
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info))
         return false;
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-        return false;
-    return (std::uint64_t(info.nFileSizeHigh) << 32) + info.nFileSizeLow == size;
+    return (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 void makeDirs(const std::wstring &dir) {
@@ -148,7 +149,7 @@ std::wstring prepare() {
     std::vector<unsigned char> raw;
     for (const Entry &e : entries) {
         const std::wstring target = dir + L"\\" + e.name;
-        if (!fileHasSize(target, e.rawSize)) {
+        if (!fileExists(target)) {
             raw.resize(e.packedSize);
             if (!in.take(raw.data(), e.packedSize))
                 return std::wstring();
@@ -176,3 +177,7 @@ std::wstring prepare() {
 }
 
 } // namespace payload
+
+extern "C" int gq_payload_prepare(void) {
+    return payload::prepare().empty() ? 0 : 1;
+}

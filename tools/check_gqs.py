@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classic GrafEq .gqs import / export checks.
+"""Classic .gqs import / export checks.
 
 Run with the GUI executable:  python tools/check_gqs.py build/GrafeqReborn.exe
 """
@@ -87,8 +87,11 @@ def main():
         p = run([str(bad), '--print-view'], timeout=30)
         check(p.returncode != 0, 'a non-.gqs file is rejected')
 
-        # An authentic file from the installed classic program, when present.
-        corpus = Path(r'C:/Program Files (x86)/Pedagoguery Software/GrafEq 2.13/Example Graphs')
+        # A corpus of classic .gqs files, when one is present.  Set GQS_CORPUS
+        # to point at a folder of .gqs files; otherwise the example folder of
+        # a default installation is tried.
+        corpus = Path(os.environ.get('GQS_CORPUS') or
+                      r'C:/Program Files (x86)/Pedagoguery Software/GrafEq 2.13/Example Graphs')
         if corpus.is_dir():
             originals = sorted(corpus.rglob('*.gqs'))
             ok = 0

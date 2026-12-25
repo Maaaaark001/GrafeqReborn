@@ -36,6 +36,9 @@ arithmetic proof that the box it covers belongs to the solution set.
 - **Polar view.**  A real `r`/`theta` scope with inner/outer radius, partial
   sectors, wrap-around, its own zoom and pan, and auto-detection for `r=…`
   relations.
+- **Classic graph files.**  `.gqs` / `.gqf` files open directly
+  (File > Open) and can be re-exported (File > Export GrafEq); the reader and
+  writer live in `native/gqs_import.cpp` and `native/gqs_export.cpp`.
 - **Export and print.**  PNG export with `1x`–`4x` supersampling whose alpha is
   the measured covered fraction of each pixel, A4/Letter page setup, and a
   headless export mode for build scripts.
@@ -89,7 +92,7 @@ Build options:
 
 | Option | Default | Effect |
 |---|---|---|
-| `GQ_FLINT_STATIC` | `ON` | Link the static FLINT from `third_party/flint-static/lib/libflint.a`: one self-contained executable, about 12 MB.  Configure fails with a clear message if the archive is missing; use `-DGQ_FLINT_STATIC=OFF` for the embedded-DLL build. |
+| `GQ_FLINT_STATIC` | `ON` | Link the static FLINT from `third_party/flint-static/lib/libflint.a`: one self-contained executable, about 12 MB.  Configure fails with a clear message if the archive is missing; use `-DGQ_FLINT_STATIC=OFF` for the embedded-DLL build.  The published release uses the DLL build, because FLINT, GMP and MPFR are LGPL-3.0-or-later and a separate DLL keeps them replaceable (see `docs/LICENSING.md`). |
 | `GQ_SINGLE_FILE` | `ON` | With `GQ_FLINT_STATIC=OFF`, embed the runtime DLLs as a resource and unpack them to `%LOCALAPPDATA%\GrafeqReborn\lib` on first run.  With `OFF` the DLLs are copied next to the executables instead. |
 | `BUILD_TESTING` | `ON` | Register the regression tests with CTest (see below). |
 
@@ -131,6 +134,7 @@ redirected.  A headless export never shows a window:
 | `--export-aa` | supersampling level 1–4 (default 2) |
 | `--export-timeout MS` | wall-clock budget for the export (default 300000) |
 | `--export-report PATH` | write the one-line result summary to a file |
+| `--save-gqs PATH` | write the loaded document as a classic `.gqs` file and exit |
 | `--print-view` | print the document's view box and exit |
 
 The report line is the contract the tests check, for example:
@@ -190,6 +194,10 @@ re-exported; the TLV reader and writer live in `native/`.
 | `native/graph_canvas.cpp` | canvas painting, layer compositing, polar scope, DPI handling |
 | `native/ui_theme.cpp` | themed owner-drawn controls |
 | `native/relation_utils.cpp` | expression normalisation shared by GUI and importer |
+| `native/gqs_import.cpp`, `native/gqs_export.cpp` | classic `.gqs` TLV reader and writer |
+| `native/polar_scope.cpp` | polar viewport model, zoom and pan |
+| `native/payload.cpp` | unpacks the embedded runtime DLLs for the single-file build |
+| `core/cli.cpp` | the `gqcli` front end |
 | `tools/` | build helpers (`make_payload.py`, `make_icon.py`, `gen_delaylib.py`) and the regression scripts |
 
 ### Tests
@@ -198,12 +206,13 @@ re-exported; the TLV reader and writer live in `native/`.
 ctest --test-dir build --output-on-failure
 ```
 
-The CTest suite runs the compiled ABI test (`tests/test_abi.c`) and seven
-end-to-end checks: syntax, binding modes, multivalued inverses, inverse
-domains, rational gcd/lcm, polar viewport and the soundness invariants
-(`tools/check_soundness.py`: AA coverage never paints an unproven pixel, a
-timeout is respected, non-ASCII paths work, deep nesting and out-of-range
-literals are rejected).  The scripts need only the Python standard library.
+The CTest suite runs two compiled tests (`tests/test_abi.c` and
+`tests/test_polar_zoom.cpp`) and eight end-to-end checks: syntax, binding
+modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
+invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
+pixel, a timeout is respected, non-ASCII paths work, deep nesting and
+out-of-range literals are rejected), the polar viewport and classic `.gqs`
+import/export.  The scripts need only the Python standard library.
 
 Run one by hand with:
 
@@ -227,7 +236,9 @@ compatibility binding rules for classic `.gqs` notation.
 
 ### License
 
-MIT — see `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+MIT — see `LICENSE` and `THIRD_PARTY_NOTICES.md`.  `docs/LICENSING.md`
+lists the LGPL-3.0 third-party libraries and explains why the release uses
+the DLL build.
 
 ---
 
@@ -253,6 +264,9 @@ MIT — see `LICENSE` and `THIRD_PARTY_NOTICES.md`.
   「未判定」而不是猜；可以把这些像素描出来，让猜测无处藏身。
 - **极坐标视图。** 真正的 `r`/`theta` 坐标系：内外半径、局部扇区、跨零回绕、
   独立的缩放与平移，`r=…` 形式的关系会自动切过去。
+- **经典图文件。** `.gqs` / `.gqf` 可以直接打开（File > Open），也可以重新导出
+  （File > Export GrafEq）；读写器在 `native/gqs_import.cpp` 与
+  `native/gqs_export.cpp`。
 - **导出与打印。** PNG 导出支持 `1x`–`4x` 超采样，每个像素的 alpha 是实测覆盖率；
   支持 A4/Letter 页面设置，以及供构建脚本使用的无窗口导出模式。
 - **快速预览。** Direct3D 11 预览路径保证交互流畅，最终细化和导出再交给精确引擎。
@@ -339,6 +353,7 @@ ctest --test-dir build --output-on-failure
 | `--export-aa` | 超采样倍数 1–4（默认 2） |
 | `--export-timeout MS` | 导出的墙钟预算（默认 300000） |
 | `--export-report PATH` | 把一行结果摘要写进文件 |
+| `--save-gqs PATH` | 把当前文档按经典 `.gqs` 写出并退出 |
 | `--print-view` | 打印文档视图并退出 |
 
 测试脚本检查的就是这行摘要，例如：
@@ -397,6 +412,10 @@ gqcli gpu-info
 | `native/graph_canvas.cpp` | 画布绘制、图层合成、极坐标视图、DPI 处理 |
 | `native/ui_theme.cpp` | 自绘主题控件 |
 | `native/relation_utils.cpp` | GUI 与导入器共用的表达式规范化 |
+| `native/gqs_import.cpp`、`native/gqs_export.cpp` | 经典 `.gqs` 的 TLV 读写 |
+| `native/polar_scope.cpp` | 极坐标视口模型、缩放与平移 |
+| `native/payload.cpp` | 单文件构建时解包内嵌的运行时 DLL |
+| `core/cli.cpp` | `gqcli` 命令行前端 |
 | `tools/` | 构建辅助（`make_payload.py`、`make_icon.py`、`gen_delaylib.py`）与回归脚本 |
 
 ### 测试
@@ -405,10 +424,11 @@ gqcli gpu-info
 ctest --test-dir build --output-on-failure
 ```
 
-CTest 包含编译出的 ABI 测试（`tests/test_abi.c`）和七个端到端检查：语法、
-绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、极坐标视口，以及可靠性
-不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、超时
-生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝）。脚本只用 Python 标准库。
+CTest 包含两个编译测试（`tests/test_abi.c` 与 `tests/test_polar_zoom.cpp`）
+和八个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
+可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
+超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝）、极坐标视口，以及
+经典 `.gqs` 导入导出。脚本只用 Python 标准库。
 
 单独运行：
 
@@ -430,4 +450,5 @@ python tools/check_polar.py    build/GrafeqReborn.exe
 
 ### 许可证
 
-MIT —— 见 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
+MIT —— 见 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`；`docs/LICENSING.md` 说明了
+LGPL-3.0 第三方库以及发布版为什么采用 DLL 构建。

@@ -46,3 +46,11 @@ The static link uses `-Wl,--gc-sections -s`, so only the FLINT functions the
 program reaches are kept.  Without the archive, configure with
 `-DGQ_FLINT_STATIC=OFF` to get the embedded-DLL build (the DLLs are deflated
 into a resource and unpacked into a per-user cache at startup).
+
+## License texts
+
+`third_party/flint-licenses/` holds the full texts of the runtime libraries
+(FLINT 3.6.0, GMP 6.3.0, MPFR 4.2.2, zlib, winpthreads, the GCC runtime
+exception) and the OpenBLAS license (build-time only).  The published release
+uses the embedded-DLL build so the LGPL-3.0 libraries stay separate,
+replaceable DLLs; see `docs/LICENSING.md` and `THIRD_PARTY_NOTICES.md`.
