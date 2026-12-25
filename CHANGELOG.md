@@ -1,21 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Performance
-
-- The GPU preview now runs on its own worker thread, in parallel with the
-  rigorous renderer, instead of being queued before it.  Enabling the preview
-  no longer delays the first exact pass; the first rigorous frame still
-  replaces the preview as before.
-
-### Features
-
-- `examples/gpu-preview.gqjson`: five oscillatory relations that make the
-  preview visible (preview on screen at 0.5 s while the rigorous figure is
-  19 %, exact image at 100 % a few seconds later), with before/after
-  screenshots in the README.
-
 ## 1.0.0 — 2026-12-26
 
 First public release.
@@ -30,6 +14,10 @@ First public release.
   frontier is classified in parallel across cores.  The 1.4 M-pixel
   "Sum of 10" example resolves 100 % in about 1.2 s (the old 4 s budget
   stopped it at 41 %).
+- The GPU preview runs on its own worker thread, in parallel with the
+  rigorous renderer, instead of being queued before it.  Enabling the
+  preview no longer delays the first exact pass; the first rigorous frame
+  still replaces the preview as before.
 
 ### UI
 
@@ -51,6 +39,10 @@ First public release.
   a headless CLI (`gqcli`).
 - Native `.gqjson` documents; classic `.gqs` / `.gqf` import and export
   (File > Open, File > Import/Export GrafEq, `--open`, `--save-gqs`).
+- `examples/gpu-preview.gqjson`: five oscillatory relations that make the
+  preview visible (preview on screen at 0.5 s while the rigorous figure is
+  19 %, exact image at 100 % a few seconds later), with before/after
+  screenshots in the README.
 - C ABI (`core/gq_c.h`) with a versioned `GqStats` structure.
 
 ### Fixes since the first internal build
