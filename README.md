@@ -65,12 +65,15 @@ Requirements:
   `gendef` and `dlltool`.
 - Python 3 at configure time (it packs the runtime payload and the delay-load
   import library; nothing at run time needs it).
-- FLINT/Arb.  A ready UCRT64 build is vendored under `third_party/flint-ucrt64`;
-  to use your own, point `CMAKE_PREFIX_PATH` at it.
+- FLINT/Arb.  The binary tree under `third_party/flint-ucrt64` is not committed;
+  fetch it once with `tools/bootstrap_flint.sh` (MSYS2 `pacman`, pinned
+  versions in `THIRD_PARTY_NOTICES.md`), or pass `-DFLINT_LOCAL=<prefix>`.
 
 ```bash
+tools/bootstrap_flint.sh
 cmake -S . -B build -G Ninja
 cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
 This produces two executables in `build/`:
@@ -86,8 +89,9 @@ Build options:
 
 | Option | Default | Effect |
 |---|---|---|
-| `GQ_FLINT_STATIC` | `ON` | Link the static FLINT from `third_party/flint-static/lib/libflint.a` when it exists: one self-contained executable, about 12 MB. |
-| `GQ_SINGLE_FILE` | `ON` | Otherwise embed the runtime DLLs as a resource and unpack them to `%LOCALAPPDATA%\GrafeqReborn\lib` on first run.  With `OFF` the DLLs are copied next to the executables instead. |
+| `GQ_FLINT_STATIC` | `ON` | Link the static FLINT from `third_party/flint-static/lib/libflint.a`: one self-contained executable, about 12 MB.  Configure fails with a clear message if the archive is missing; use `-DGQ_FLINT_STATIC=OFF` for the embedded-DLL build. |
+| `GQ_SINGLE_FILE` | `ON` | With `GQ_FLINT_STATIC=OFF`, embed the runtime DLLs as a resource and unpack them to `%LOCALAPPDATA%\GrafeqReborn\lib` on first run.  With `OFF` the DLLs are copied next to the executables instead. |
+| `BUILD_TESTING` | `ON` | Register the regression tests with CTest (see below). |
 
 ### Using the window
 
@@ -191,18 +195,28 @@ re-exported; the TLV reader and writer live in `native/`.
 ### Tests
 
 ```bash
-python tools/check_syntax.py        build/gqcli.exe
-python tools/check_binding.py       build/gqcli.exe build/GrafeqReborn.exe
-python tools/check_multiinv.py      build/gqcli.exe
-python tools/check_inverse_diamond.py build/gqcli.exe
-python tools/check_rational_gcd.py  build/gqcli.exe
-python tools/check_polar.py         build/GrafeqReborn.exe
-python tools/check_wheel_stress.py  build/GrafeqReborn.exe
+ctest --test-dir build --output-on-failure
+```
+
+The CTest suite runs the compiled ABI test (`tests/test_abi.c`) and seven
+end-to-end checks: syntax, binding modes, multivalued inverses, inverse
+domains, rational gcd/lcm, polar viewport and the soundness invariants
+(`tools/check_soundness.py`: AA coverage never paints an unproven pixel, a
+timeout is respected, non-ASCII paths work, deep nesting and out-of-range
+literals are rejected).  The scripts need only the Python standard library.
+
+Run one by hand with:
+
+```bash
+python tools/check_soundness.py build/gqcli.exe
+python tools/check_binding.py  build/gqcli.exe build/GrafeqReborn.exe
+python tools/check_polar.py    build/GrafeqReborn.exe
 ```
 
 Each script prints `ok`/`FAIL` per case and a final `n/m … checks passed`.
-`tools/harness/` holds the interactive helpers: screenshots of a running
-window, a render benchmark, an ASCII layout dump and icon probes.
+`tools/check_wheel_stress.py` is an interactive stress helper (not part of
+CTest).  `tools/harness/` holds screenshots of a running window, a render
+benchmark, an ASCII layout dump and icon probes.
 
 ### Known limitations and roadmap
 
@@ -264,12 +278,15 @@ MIT — see `LICENSE` and `THIRD_PARTY_NOTICES.md`.
 - MSYS2 **UCRT64** 工具链：`gcc`/`g++` 13 以上、`cmake` 3.20 以上、`ninja`、
   `gendef`、`dlltool`。
 - 配置阶段需要 Python 3（用于打包运行时 payload 和延迟加载导入库，运行期不需要）。
-- FLINT/Arb：仓库自带 UCRT64 预编译版本（`third_party/flint-ucrt64`）；
-  想用自己的版本就改 `CMAKE_PREFIX_PATH`。
+- FLINT/Arb：`third_party/flint-ucrt64` 下的二进制不入库；首次运行
+  `tools/bootstrap_flint.sh` 用 MSYS2 `pacman` 拉取（版本见
+  `THIRD_PARTY_NOTICES.md`），或用 `-DFLINT_LOCAL=<prefix>` 指向已有安装。
 
 ```bash
+tools/bootstrap_flint.sh
 cmake -S . -B build -G Ninja
 cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
 在 `build/` 下得到两个可执行文件：
@@ -285,8 +302,9 @@ cmake --build build
 
 | 选项 | 默认 | 作用 |
 |---|---|---|
-| `GQ_FLINT_STATIC` | `ON` | 若存在 `third_party/flint-static/lib/libflint.a` 就静态链接：单文件、约 12 MB、不落地。 |
-| `GQ_SINGLE_FILE` | `ON` | 否则把运行时 DLL 作为资源嵌入，首次运行时解包到 `%LOCALAPPDATA%\GrafeqReborn\lib`；设为 `OFF` 则把 DLL 复制到可执行文件旁边。 |
+| `GQ_FLINT_STATIC` | `ON` | 静态链接 `third_party/flint-static/lib/libflint.a`：单文件、约 12 MB、不落地。缺少该库时配置阶段直接报错；要用内嵌 DLL 方案请设 `-DGQ_FLINT_STATIC=OFF`。 |
+| `GQ_SINGLE_FILE` | `ON` | 在 `GQ_FLINT_STATIC=OFF` 时把运行时 DLL 作为资源嵌入，首次运行时解包到 `%LOCALAPPDATA%\GrafeqReborn\lib`；设为 `OFF` 则把 DLL 复制到可执行文件旁边。 |
+| `BUILD_TESTING` | `ON` | 用 CTest 注册回归测试（见下）。 |
 
 ### 窗口操作
 
@@ -384,17 +402,25 @@ gqcli gpu-info
 ### 测试
 
 ```bash
-python tools/check_syntax.py        build/gqcli.exe
-python tools/check_binding.py       build/gqcli.exe build/GrafeqReborn.exe
-python tools/check_multiinv.py      build/gqcli.exe
-python tools/check_inverse_diamond.py build/gqcli.exe
-python tools/check_rational_gcd.py  build/gqcli.exe
-python tools/check_polar.py         build/GrafeqReborn.exe
-python tools/check_wheel_stress.py  build/GrafeqReborn.exe
+ctest --test-dir build --output-on-failure
+```
+
+CTest 包含编译出的 ABI 测试（`tests/test_abi.c`）和七个端到端检查：语法、
+绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、极坐标视口，以及可靠性
+不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、超时
+生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝）。脚本只用 Python 标准库。
+
+单独运行：
+
+```bash
+python tools/check_soundness.py build/gqcli.exe
+python tools/check_binding.py  build/gqcli.exe build/GrafeqReborn.exe
+python tools/check_polar.py    build/GrafeqReborn.exe
 ```
 
 每个脚本逐例输出 `ok`/`FAIL`，最后给出 `n/m … checks passed`。
-`tools/harness/` 是交互式辅助工具：窗口截图、渲染基准、ASCII 布局转储、图标探针。
+`tools/check_wheel_stress.py` 是交互式压力脚本（不在 CTest 中）。
+`tools/harness/` 是窗口截图、渲染基准、ASCII 布局转储、图标探针等辅助工具。
 
 ### 已知限制与路线图
 

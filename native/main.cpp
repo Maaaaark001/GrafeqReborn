@@ -14,6 +14,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <mutex>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -89,6 +93,11 @@ struct AppState {
     double qualityTarget = 99.9;
     double printMarginInches = 0.25;
     int exportTimeoutMs = 300000;
+    // Interactive renders get a real budget; -1 meant "never stop" and a
+    // hard relation could pin a core forever with the status stuck on
+    // "Rendering...".  The progressive pass reports the timeout as a stop
+    // reason instead of pretending it finished.
+    int renderTimeoutMs = 4000;
     int generation = 0;
     std::atomic<int> liveGeneration{0};
     std::vector<int> layerUncertain;
@@ -102,6 +111,14 @@ struct AppState {
     std::vector<unsigned char> previewShowing;
     int pendingLayers = 0;
     bool exportInProgress = false;
+    // The export and print jobs are joinable workers with cancellation flags.
+    // Closing the window stops them instead of letting a detached thread write
+    // half a PNG or talk to a printer after the process is already shutting down.
+    std::thread exportThread;
+    std::shared_ptr<std::atomic<bool>> exportCancel;
+    std::thread printThread;
+    std::shared_ptr<std::atomic<bool>> printCancel;
+    HDC printDc = nullptr;
 };
 
 AppState g;
@@ -110,6 +127,21 @@ struct ExportDone {
     std::wstring path;
     std::string error;
     RenderSummary summary;
+    int requestedAA = 0;
+};
+
+struct PrintDone {
+    std::vector<unsigned char> bgra;
+    int imgW = 0;
+    int imgH = 0;
+    HDC dc = nullptr;
+    int pageW = 0;
+    int pageH = 0;
+    int marginX = 0;
+    int marginY = 0;
+    std::string error;
+    RenderSummary summary;
+    bool rendered = false;
 };
 
 std::wstring toWide(const std::string &s) {
@@ -274,6 +306,7 @@ struct ProgressJob {
     int layerIndex = 0;
     int width = 0, height = 0;
     double target = 99.9;
+    int timeoutMs = 4000;
     RelationItem rel;
     GraphDoc doc;
 };
@@ -290,6 +323,69 @@ struct GpuPreviewBatch {
     };
     std::vector<Item> items;
 };
+
+// ---- render job queue ----
+// One serial worker owns every render.  The old code detached one thread per
+// relation per view change: a drag could leave dozens of threads, each holding
+// a full RGBA frame, and a thread could still be running after its window was
+// destroyed.  Jobs now sit in a generation-stamped FIFO; a job whose
+// generation is stale is dropped without running, and the worker is joined
+// before the process tears down the interval-arithmetic state.
+struct RenderTask {
+    bool gpu = false;
+    std::shared_ptr<ProgressJob> cpu;
+    std::shared_ptr<GpuPreviewBatch> gpuBatch;
+};
+
+std::mutex taskMutex;
+std::condition_variable taskCv;
+std::deque<RenderTask> tasks;
+std::thread worker;
+bool workerStarted = false;
+bool workerStop = false;
+
+// Progress frames are coalesced per (generation, layer): only the newest
+// frame is kept, and one posted notification drains the mailbox.  A 4K
+// progressive render used to post a full RGBA copy per quadtree level per
+// relation, all of which sat in the message queue.
+struct FrameKey {
+    int generation = 0;
+    int layer = 0;
+    bool preview = false;
+    bool operator<(const FrameKey &o) const {
+        if (generation != o.generation) return generation < o.generation;
+        if (layer != o.layer) return layer < o.layer;
+        return preview < o.preview;
+    }
+};
+std::mutex frameMutex;
+std::map<FrameKey, RenderOutput *> pendingFrames;
+bool framePosted = false;
+
+void queueFrame(HWND hwnd, RenderOutput *out) {
+    {
+        std::lock_guard<std::mutex> lk(frameMutex);
+        FrameKey key{out->generation, out->layerIndex, out->preview};
+        auto it = pendingFrames.find(key);
+        if (it != pendingFrames.end()) {
+            delete it->second;
+            it->second = out;
+        } else {
+            pendingFrames.emplace(key, out);
+        }
+        if (framePosted)
+            return;
+        framePosted = true;
+    }
+    if (!IsWindow(hwnd) || !PostMessageW(hwnd, kMsgRenderDone, 0, 0)) {
+        std::lock_guard<std::mutex> lk(frameMutex);
+        framePosted = false;
+    }
+}
+
+void drainFrames();
+void handleRenderOutput(RenderOutput *out);
+void renderWorkerLoop();
 
 void gpuPreviewThread(GpuPreviewBatch *batch) {
     for (const GpuPreviewBatch::Item &item : batch->items) {
@@ -325,14 +421,14 @@ void gpuPreviewThread(GpuPreviewBatch *batch) {
             layer.rgba[i * 4 + 3] = s == 1 ? 255 : (s == 2 ? 105 : 0);
         }
         out->layers.push_back(std::move(layer));
-        if (!IsWindow(batch->hwnd) ||
-            !PostMessageW(batch->hwnd, kMsgRenderDone, 0,
-                          reinterpret_cast<LPARAM>(out))) {
+        if (!IsWindow(batch->hwnd)) {
             delete out;
             break;
         }
+        queueFrame(batch->hwnd, out);
     }
-    delete batch;
+    // The batch is owned by the shared_ptr in RenderTask; the old detached
+    // thread owned it and deleted it here, which would double-free now.
 }
 
 int progressiveCallback(const unsigned char *rgba, int width, int height,
@@ -365,11 +461,11 @@ int progressiveCallback(const unsigned char *rgba, int width, int height,
     const std::size_t bytes = std::size_t(width) * std::size_t(height) * 4;
     layer.rgba.assign(rgba, rgba + bytes);
     out->layers.push_back(std::move(layer));
-    if (!IsWindow(job->hwnd) ||
-        !PostMessageW(job->hwnd, kMsgRenderDone, 0, reinterpret_cast<LPARAM>(out))) {
+    if (!IsWindow(job->hwnd)) {
         delete out;
         return 0;
     }
+    queueFrame(job->hwnd, out);
     return 1;
 }
 
@@ -391,9 +487,10 @@ void postRenderFinal(ProgressJob *job, const GqStats &stats, const std::string &
     out->timedOut = stats.timed_out != 0;
     out->evalCount = stats.eval_count;
     out->error = error;
-    if (!IsWindow(job->hwnd) ||
-        !PostMessageW(job->hwnd, kMsgRenderDone, 0, reinterpret_cast<LPARAM>(out)))
+    if (!IsWindow(job->hwnd))
         delete out;
+    else
+        queueFrame(job->hwnd, out);
 }
 
 void startRender() {
@@ -442,55 +539,139 @@ void startRender() {
         setStatus(L"No visible relations");
         return;
     }
-    for (std::size_t slot = 0; slot < visible.size(); ++slot) {
-        auto *job = new ProgressJob;
-        job->hwnd = g.hwnd;
-        job->generation = gen;
-        job->layerIndex = int(slot);
-        job->width = width;
-        job->height = height;
-        job->target = g.qualityTarget;
-        job->rel = g.doc.relations[std::size_t(visible[slot])];
-        job->doc = g.doc;
-        std::thread([job] {
-            char err[512] = {};
-            char type[64] = {};
-            GqStats stats{};
-            double vxmin = job->doc.xmin, vxmax = job->doc.xmax;
-            double vymin = job->doc.ymin, vymax = job->doc.ymax;
-            viewBoxForCanvas(job->doc, job->width, job->height,
-                             vxmin, vxmax, vymin, vymax);
-            const int ok = gq_render_progressive_cancel(
-                job->rel.expression.c_str(), vxmin, vxmax,
-                vymin, vymax, job->width, job->height,
-                -1, job->target, progressiveCallback, job,
-                [](void *u) {
-                    auto *j = static_cast<ProgressJob *>(u);
-                    return (j && g.liveGeneration.load() != j->generation) ? 1 : 0;
-                },
-                job,
-                nullptr, 0, err, int(sizeof(err)), type, int(sizeof(type)), &stats);
-            postRenderFinal(job, stats, ok ? std::string() : std::string(err));
-            delete job;
-        }).detach();
-    }
-    if (g.doc.gpuPreview) {
-        auto *batch = new GpuPreviewBatch;
-        batch->hwnd = g.hwnd;
-        batch->generation = gen;
-        batch->width = width;
-        batch->height = height;
-        viewBoxForCanvas(g.doc, width, height,
-                         batch->xmin, batch->xmax, batch->ymin, batch->ymax);
-        for (std::size_t slot = 0; slot < visible.size(); ++slot) {
-            GpuPreviewBatch::Item item;
-            item.layerIndex = int(slot);
-            item.expression = g.doc.relations[std::size_t(visible[slot])].expression;
-            item.color = g.doc.relations[std::size_t(visible[slot])].color;
-            batch->items.push_back(std::move(item));
+    {
+        std::vector<RenderTask> batch;
+        batch.reserve(visible.size() * 2);
+        if (g.doc.gpuPreview) {
+            auto gpu = std::make_shared<GpuPreviewBatch>();
+            gpu->hwnd = g.hwnd;
+            gpu->generation = gen;
+            gpu->width = width;
+            gpu->height = height;
+            viewBoxForCanvas(g.doc, width, height,
+                             gpu->xmin, gpu->xmax, gpu->ymin, gpu->ymax);
+            for (std::size_t slot = 0; slot < visible.size(); ++slot) {
+                GpuPreviewBatch::Item item;
+                item.layerIndex = int(slot);
+                item.expression = g.doc.relations[std::size_t(visible[slot])].expression;
+                item.color = g.doc.relations[std::size_t(visible[slot])].color;
+                gpu->items.push_back(std::move(item));
+            }
+            RenderTask task;
+            task.gpu = true;
+            task.gpuBatch = std::move(gpu);
+            batch.push_back(std::move(task));
         }
-        std::thread(gpuPreviewThread, batch).detach();
+        for (std::size_t slot = 0; slot < visible.size(); ++slot) {
+            auto job = std::make_shared<ProgressJob>();
+            job->hwnd = g.hwnd;
+            job->generation = gen;
+            job->layerIndex = int(slot);
+            job->width = width;
+            job->height = height;
+            job->target = g.qualityTarget;
+            job->timeoutMs = g.renderTimeoutMs;
+            job->rel = g.doc.relations[std::size_t(visible[slot])];
+            job->doc = g.doc;
+            RenderTask task;
+            task.cpu = std::move(job);
+            batch.push_back(std::move(task));
+        }
+        {
+            std::lock_guard<std::mutex> lk(taskMutex);
+            for (auto &task : batch)
+                tasks.push_back(std::move(task));
+        }
+        if (!workerStarted) {
+            workerStarted = true;
+            workerStop = false;
+            worker = std::thread(renderWorkerLoop);
+        }
+        taskCv.notify_all();
     }
+}
+
+void runCpuTask(ProgressJob &job) {
+    if (g.liveGeneration.load() != job.generation)
+        return;
+    char err[512] = {};
+    char type[64] = {};
+    GqStats stats{};
+    stats.struct_size = int(sizeof(stats));
+    double vxmin = job.doc.xmin, vxmax = job.doc.xmax;
+    double vymin = job.doc.ymin, vymax = job.doc.ymax;
+    viewBoxForCanvas(job.doc, job.width, job.height,
+                     vxmin, vxmax, vymin, vymax);
+    const int ok = gq_render_progressive_cancel(
+        job.rel.expression.c_str(), vxmin, vxmax,
+        vymin, vymax, job.width, job.height,
+        job.timeoutMs, job.target, progressiveCallback, &job,
+        [](void *u) {
+            auto *j = static_cast<ProgressJob *>(u);
+            return (j && (g.liveGeneration.load() != j->generation ||
+                          workerStop)) ? 1 : 0;
+        },
+        &job,
+        nullptr, 0, err, int(sizeof(err)), type, int(sizeof(type)), &stats);
+    postRenderFinal(&job, stats, ok ? std::string() : std::string(err));
+}
+
+void renderWorkerLoop() {
+    for (;;) {
+        RenderTask task;
+        {
+            std::unique_lock<std::mutex> lk(taskMutex);
+            taskCv.wait(lk, [] { return workerStop || !tasks.empty(); });
+            if (workerStop)
+                return;
+            if (tasks.empty())
+                continue;
+            task = std::move(tasks.front());
+            tasks.pop_front();
+        }
+        if (workerStop)
+            return;
+        if (task.gpu) {
+            if (task.gpuBatch)
+                gpuPreviewThread(task.gpuBatch.get());
+        } else if (task.cpu) {
+            runCpuTask(*task.cpu);
+        }
+    }
+}
+
+void drainFrames() {
+    for (;;) {
+        RenderOutput *out = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(frameMutex);
+            if (pendingFrames.empty()) {
+                framePosted = false;
+                break;
+            }
+            auto it = pendingFrames.begin();
+            out = it->second;
+            pendingFrames.erase(it);
+        }
+        if (out)
+            handleRenderOutput(out);
+    }
+}
+
+void stopRenderWorker() {
+    {
+        std::lock_guard<std::mutex> lk(taskMutex);
+        workerStop = true;
+        tasks.clear();
+    }
+    taskCv.notify_all();
+    if (worker.joinable())
+        worker.join();
+    std::lock_guard<std::mutex> lk(frameMutex);
+    for (auto &kv : pendingFrames)
+        delete kv.second;
+    pendingFrames.clear();
+    framePosted = false;
 }
 
 void scheduleRender() {
@@ -1443,14 +1624,23 @@ void doExport() {
     job->path = toUtf8(chosen);
     job->doc = g.doc;
     job->settings = choice.settings;
+    if (g.exportThread.joinable())
+        g.exportThread.join(); // the previous export already reported back
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    g.exportCancel = cancel;
+    job->settings.cancelled = [](void *user) -> int {
+        return reinterpret_cast<std::atomic<bool> *>(user)->load() ? 1 : 0;
+    };
+    job->settings.cancelUser = cancel.get();
     g.exportInProgress = true;
     setStatus(L"Exporting PNG " + std::to_wstring(choice.settings.width) + L"x" +
               std::to_wstring(choice.settings.height) + L" (depth " +
               std::to_wstring(choice.settings.maxDepth) + L", AA " +
               std::to_wstring(choice.settings.antialias) + L"x, background)...");
-    std::thread([job] {
+    g.exportThread = std::thread([job, cancel] {
         auto *result = new ExportDone;
         result->path = toWide(job->path);
+        result->requestedAA = job->settings.antialias;
         std::string error;
         const bool ok = exportGraphPng(job->doc, job->settings, job->path, &error,
                                        &result->summary);
@@ -1461,7 +1651,7 @@ void doExport() {
                           reinterpret_cast<LPARAM>(result)))
             delete result;
         delete job;
-    }).detach();
+    });
 }
 
 void doPrint() {
@@ -1483,56 +1673,86 @@ void doPrint() {
     const int dpiY = std::max(1, int(GetDeviceCaps(dc, LOGPIXELSY)));
     const int marginX = int(std::lround(dpiX * g.printMarginInches));
     const int marginY = int(std::lround(dpiY * g.printMarginInches));
-    const int imgW = 2000;
-    const int imgH = 1500;
-    std::vector<unsigned char> bgra;
-    std::string error;
-    const bool rendered = renderGraphBgra(g.doc, imgW, imgH, g.exportTimeoutMs,
-                                          bgra, &error);
-    bool printed = false;
-    if (rendered) {
-        DOCINFOW di{};
-        di.cbSize = sizeof(di);
-        di.lpszDocName = L"GrafeqReborn Graph";
-        if (StartDocW(dc, &di) > 0) {
-            if (StartPage(dc) > 0) {
-                BITMAPINFO bi{};
-                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bi.bmiHeader.biWidth = imgW;
-                bi.bmiHeader.biHeight = -imgH;
-                bi.bmiHeader.biPlanes = 1;
-                bi.bmiHeader.biBitCount = 32;
-                bi.bmiHeader.biCompression = BI_RGB;
-                const double scale = std::min(
-                    double(std::max(1, pageW - 2 * marginX)) / imgW,
-                    double(std::max(1, pageH - 2 * marginY)) / imgH);
-                const int dstW = std::max(1, int(imgW * scale));
-                const int dstH = std::max(1, int(imgH * scale));
-                const int dstX = (pageW - dstW) / 2;
-                const int dstY = (pageH - dstH) / 2;
-                StretchDIBits(dc, dstX, dstY, dstW, dstH, 0, 0, imgW, imgH,
-                              bgra.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
-                printed = EndPage(dc) > 0;
-            }
-            EndDoc(dc);
-        } else {
-            error = "StartDoc failed";
-        }
+    // Render at the printable area's aspect ratio, not a fixed 4:3: an A4
+    // portrait page would otherwise stretch the graph horizontally.
+    const int areaW = std::max(1, pageW - 2 * marginX);
+    const int areaH = std::max(1, pageH - 2 * marginY);
+    const double aspect = double(areaW) / double(areaH);
+    int imgW = 0;
+    int imgH = 0;
+    const int longSide = 2000;
+    if (aspect >= 1.0) {
+        imgW = longSide;
+        imgH = std::max(1, int(std::lround(longSide / aspect)));
+    } else {
+        imgH = longSide;
+        imgW = std::max(1, int(std::lround(longSide * aspect)));
     }
-    DeleteDC(dc);
     if (pd.hDevMode)
         GlobalFree(pd.hDevMode);
     if (pd.hDevNames)
         GlobalFree(pd.hDevNames);
-    if (!printed)
-        setStatus(L"Printing failed: " + toWide(error.empty() ? "unknown error" : error));
-    else
-        setStatus(L"Sent graph to printer");
+
+    if (g.printThread.joinable())
+        g.printThread.join(); // the previous job already reported back
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    g.printCancel = cancel;
+    g.printDc = dc;
+
+    struct PrintJob {
+        HWND hwnd = nullptr;
+        GraphDoc doc;
+        RenderSettings settings;
+        HDC dc = nullptr;
+        int pageW = 0;
+        int pageH = 0;
+        int marginX = 0;
+        int marginY = 0;
+    };
+    auto *job = new PrintJob;
+    job->hwnd = g.hwnd;
+    job->doc = g.doc;
+    job->dc = dc;
+    job->pageW = pageW;
+    job->pageH = pageH;
+    job->marginX = marginX;
+    job->marginY = marginY;
+    job->settings.useViewBox = true;
+    job->settings.width = imgW;
+    job->settings.height = imgH;
+    job->settings.timeoutMs = g.exportTimeoutMs;
+    job->settings.maxDepth = 12;
+    job->settings.antialias = 2;
+    job->settings.cancelled = [](void *user) -> int {
+        return reinterpret_cast<std::atomic<bool> *>(user)->load() ? 1 : 0;
+    };
+    job->settings.cancelUser = cancel.get();
+
+    setStatus(L"Printing...");
+    g.printThread = std::thread([job, cancel] {
+        auto *result = new PrintDone;
+        result->dc = job->dc;
+        result->imgW = job->settings.width;
+        result->imgH = job->settings.height;
+        result->pageW = job->pageW;
+        result->pageH = job->pageH;
+        result->marginX = job->marginX;
+        result->marginY = job->marginY;
+        result->rendered = renderGraphBgra(job->doc, job->settings, result->bgra,
+                                           &result->error, &result->summary);
+        if (!result->rendered && result->error.empty())
+            result->error = "render cancelled";
+        if (!IsWindow(job->hwnd) ||
+            !PostMessageW(job->hwnd, kMsgPrintDone, 0,
+                          reinterpret_cast<LPARAM>(result)))
+            delete result;
+        delete job;
+    });
 }
 
 void doNew() {
     g.doc = GraphDoc{};
-    gq_set_binding_mode(0);
+    gq_set_binding_mode(1);
     RelationItem rel;
     rel.expression = "y = sin(x)";
     rel.type = "explicit_x";
@@ -1859,101 +2079,10 @@ void createMenu(HWND hwnd) {
     SetMenu(hwnd, bar);
 }
 
-LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CREATE:
-        g.hwnd = hwnd;
-        g.instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
-        ui::init(hwnd);
-        if (!ui::registerControls(g.instance))
-            MessageBoxW(hwnd, L"Could not register the themed control classes.",
-                        L"GrafeqReborn", MB_ICONERROR);
-        g.font = ui::fontBody();
-        g.bgBrush = CreateSolidBrush(ui::palette().windowBg);
-        g.fieldBrush = CreateSolidBrush(ui::palette().surface);
-        createMenu(hwnd);
-        createControls(hwnd);
-        {
-            RelationItem rel;
-            rel.expression = "y = sin(x)";
-            rel.type = "explicit_x";
-            rel.color = kPalette[0];
-            g.doc.relations.push_back(rel);
-            g.doc.ymin = -8.0; g.doc.ymax = 8.0;
-        }
-        updateAllControls();
-        {
-            RECT cr{};
-            GetClientRect(hwnd, &cr);
-            layoutControls(cr.right, cr.bottom);
-        }
-        return 0;
-    case WM_SIZE:
-        if (wp != SIZE_MINIMIZED)
-            layoutControls(LOWORD(lp), HIWORD(lp));
-        return 0;
-    case WM_GETMINMAXINFO: {
-        // The sidebar is a fixed column of controls; below this size the
-        // compact layout no longer fits and the last section would be
-        // clipped, so stop the user from shrinking past it.
-        auto *mmi = reinterpret_cast<MINMAXINFO *>(lp);
-        RECT r{0, 0, ui::scalePx(624), ui::scalePx(502)};
-        AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, TRUE, 0);
-        mmi->ptMinTrackSize.x = r.right - r.left;
-        mmi->ptMinTrackSize.y = r.bottom - r.top;
-        return 0;
-    }
-    case WM_TIMER:
-        if (wp == kRenderTimer) {
-            KillTimer(hwnd, kRenderTimer);
-            startRender();
-        }
-        return 0;
-    case kMsgExportDone: {
-        auto *result = reinterpret_cast<ExportDone *>(lp);
-        g.exportInProgress = false;
-        if (!result)
-            return 0;
-        if (result->error.empty()) {
-            const RenderSummary &s = result->summary;
-            wchar_t line[512];
-            wchar_t tail[96] = L"";
-            // A timeout or a resolution cap is not a clean finish, even when
-            // every pixel happened to resolve: say so on the status line.
-            if (s.stop_reason != GQ_STOP_FRONTIER_EXHAUSTED &&
-                s.stop_reason != GQ_STOP_TARGET_REACHED)
-                std::swprintf(tail, 96, L" \u00b7 stopped: %hs", s.stop_text.c_str());
-            std::swprintf(line, 512,
-                          L"Exported %dx%d, %dx AA, depth %d, %llu evals, %.0f ms%s",
-                          s.width, s.height, s.antialias, s.max_depth_reached,
-                          s.eval_count, s.ms, tail);
-            setStatus(line);
-            if (s.pixels_uncertain > 0) {
-                std::swprintf(line, 512,
-                              L"%d of %d pixels stayed undecided (a boundary runs "
-                              L"through them at this resolution).\n"
-                              L"%d pixels carry a measured edge coverage.\n\n"
-                              L"Stopped because: %hs.",
-                              s.pixels_uncertain, s.width * s.height,
-                              s.pixels_partial, s.stop_text.c_str());
-                MessageBoxW(hwnd, line, L"Export finished",
-                            MB_ICONINFORMATION | MB_OK);
-            }
-        } else {
-            setStatus(L"Export failed");
-            MessageBoxW(hwnd, (L"Could not export PNG:\n" + toWide(result->error)).c_str(),
-                        kTitle, MB_ICONERROR | MB_OK);
-        }
-        delete result;
-        return 0;
-    }
-    case kMsgRenderDone: {
-        auto *out = reinterpret_cast<RenderOutput *>(lp);
-        if (!out)
-            return 0;
+void handleRenderOutput(RenderOutput *out) {
         if (out->generation != g.generation) {
             delete out;
-            return 0;
+            return;
         }
         if (out->preview) {
             if (out->layerIndex >= 0 &&
@@ -1980,7 +2109,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 setStatus(L"GPU preview ready; refining rigorously...");
             }
             delete out;
-            return 0;
+            return;
         }
         if (!out->error.empty()) {
             setStatus(L"Render error: " + toWide(out->error));
@@ -1989,7 +2118,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.pendingLayers == 0)
                 g.canvas.setRendering(false);
             delete out;
-            return 0;
+            return;
         } else {
             if (out->layerIndex >= 0 && out->layerIndex < int(g.canvas.layers.size()) &&
                 !out->layers.empty()) {
@@ -2087,6 +2216,203 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             setStatus(buf);
         }
         delete out;
+}
+
+LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        g.hwnd = hwnd;
+        g.instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
+        ui::init(hwnd);
+        if (!ui::registerControls(g.instance))
+            MessageBoxW(hwnd, L"Could not register the themed control classes.",
+                        L"GrafeqReborn", MB_ICONERROR);
+        g.font = ui::fontBody();
+        g.bgBrush = CreateSolidBrush(ui::palette().windowBg);
+        g.fieldBrush = CreateSolidBrush(ui::palette().surface);
+        createMenu(hwnd);
+        createControls(hwnd);
+        {
+            RelationItem rel;
+            rel.expression = "y = sin(x)";
+            rel.type = "explicit_x";
+            rel.color = kPalette[0];
+            g.doc.relations.push_back(rel);
+            g.doc.ymin = -8.0; g.doc.ymax = 8.0;
+        }
+        updateAllControls();
+        {
+            RECT cr{};
+            GetClientRect(hwnd, &cr);
+            layoutControls(cr.right, cr.bottom);
+        }
+        return 0;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED)
+            layoutControls(LOWORD(lp), HIWORD(lp));
+        return 0;
+    case WM_DPICHANGED: {
+        // PerMonitorV2: the window moved to a monitor with a different
+        // scale.  ui::init() re-creates the fonts at the new DPI; every
+        // child is re-fonted and laid out in DIPs, and Windows' suggested
+        // rectangle keeps the window the same physical size.
+        ui::init(hwnd);
+        g.font = ui::fontBody();
+        EnumChildWindows(
+            hwnd,
+            [](HWND child, LPARAM font) -> BOOL {
+                SendMessageW(child, WM_SETFONT, WPARAM(font), TRUE);
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(g.font));
+        const RECT *suggested = reinterpret_cast<const RECT *>(lp);
+        if (suggested)
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        // The sidebar is a fixed column of controls; below this size the
+        // compact layout no longer fits and the last section would be
+        // clipped, so stop the user from shrinking past it.
+        auto *mmi = reinterpret_cast<MINMAXINFO *>(lp);
+        RECT r{0, 0, ui::scalePx(624), ui::scalePx(502)};
+        AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, TRUE, 0);
+        mmi->ptMinTrackSize.x = r.right - r.left;
+        mmi->ptMinTrackSize.y = r.bottom - r.top;
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == kRenderTimer) {
+            KillTimer(hwnd, kRenderTimer);
+            startRender();
+        }
+        return 0;
+    case kMsgExportDone: {
+        auto *result = reinterpret_cast<ExportDone *>(lp);
+        if (g.exportThread.joinable())
+            g.exportThread.join();
+        g.exportCancel.reset();
+        g.exportInProgress = false;
+        if (!result)
+            return 0;
+        if (result->error.empty()) {
+            const RenderSummary &s = result->summary;
+            wchar_t line[512];
+            wchar_t tail[96] = L"";
+            // A timeout or a resolution cap is not a clean finish, even when
+            // every pixel happened to resolve: say so on the status line.
+            if (s.stop_reason != GQ_STOP_FRONTIER_EXHAUSTED &&
+                s.stop_reason != GQ_STOP_TARGET_REACHED)
+                std::swprintf(tail, 96, L" \u00b7 stopped: %hs", s.stop_text.c_str());
+            wchar_t aaText[96];
+            if (result->requestedAA > 0 && result->requestedAA != s.antialias)
+                std::swprintf(aaText, 96,
+                              L"%dx AA (requested %dx; memory budget)", s.antialias,
+                              result->requestedAA);
+            else
+                std::swprintf(aaText, 96, L"%dx AA", s.antialias);
+            std::swprintf(line, 512,
+                          L"Exported %dx%d, %ls, depth %d, %llu evals, %.0f ms%s",
+                          s.width, s.height, aaText, s.max_depth_reached,
+                          s.eval_count, s.ms, tail);
+            setStatus(line);
+            if (s.pixels_uncertain > 0) {
+                std::swprintf(line, 512,
+                              L"%d of %d pixels stayed undecided (a boundary runs "
+                              L"through them at this resolution).\n"
+                              L"%d pixels carry a measured edge coverage.\n\n"
+                              L"Stopped because: %hs.",
+                              s.pixels_uncertain, s.width * s.height,
+                              s.pixels_partial, s.stop_text.c_str());
+                MessageBoxW(hwnd, line, L"Export finished",
+                            MB_ICONINFORMATION | MB_OK);
+            }
+        } else {
+            setStatus(L"Export failed");
+            MessageBoxW(hwnd, (L"Could not export PNG:\n" + toWide(result->error)).c_str(),
+                        kTitle, MB_ICONERROR | MB_OK);
+        }
+        delete result;
+        return 0;
+    }
+    case kMsgPrintDone: {
+        auto *result = reinterpret_cast<PrintDone *>(lp);
+        if (g.printThread.joinable())
+            g.printThread.join();
+        g.printCancel.reset();
+        g.printDc = nullptr;
+        if (!result)
+            return 0;
+        bool printed = false;
+        std::string error = result->error;
+        if (result->rendered && result->dc) {
+            HDC dc = result->dc;
+            DOCINFOW di{};
+            di.cbSize = sizeof(di);
+            di.lpszDocName = L"GrafeqReborn Graph";
+            if (StartDocW(dc, &di) > 0) {
+                if (StartPage(dc) > 0) {
+                    BITMAPINFO bi{};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = result->imgW;
+                    bi.bmiHeader.biHeight = -result->imgH;
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB;
+                    const double scale = std::min(
+                        double(std::max(1, result->pageW - 2 * result->marginX)) /
+                            result->imgW,
+                        double(std::max(1, result->pageH - 2 * result->marginY)) /
+                            result->imgH);
+                    const int dstW = std::max(1, int(result->imgW * scale));
+                    const int dstH = std::max(1, int(result->imgH * scale));
+                    const int dstX = (result->pageW - dstW) / 2;
+                    const int dstY = (result->pageH - dstH) / 2;
+                    StretchDIBits(dc, dstX, dstY, dstW, dstH, 0, 0,
+                                  result->imgW, result->imgH,
+                                  result->bgra.data(), &bi, DIB_RGB_COLORS,
+                                  SRCCOPY);
+                    printed = EndPage(dc) > 0;
+                }
+                EndDoc(dc);
+            } else {
+                error = "StartDoc failed";
+            }
+        }
+        if (result->dc)
+            DeleteDC(result->dc);
+        if (!printed) {
+            setStatus(L"Printing failed: " +
+                      toWide(error.empty() ? "unknown error" : error));
+        } else {
+            setStatus(L"Sent graph to printer");
+            if (result->summary.stop_reason != GQ_STOP_FRONTIER_EXHAUSTED &&
+                result->summary.stop_reason != GQ_STOP_TARGET_REACHED) {
+                wchar_t line[512];
+                std::swprintf(line, 512,
+                              L"The print was sent before the proof finished (%hs).\n"
+                              L"%d pixels stayed undecided at this resolution.",
+                              result->summary.stop_text.c_str(),
+                              result->summary.pixels_uncertain);
+                MessageBoxW(hwnd, line, L"Print",
+                            MB_ICONINFORMATION | MB_OK);
+            }
+        }
+        delete result;
+        return 0;
+    }
+    case kMsgRenderDone: {
+        // The notification carries no frame: frames are coalesced in the
+        // mailbox, and one drain delivers every pending (generation, layer).
+        auto *out = reinterpret_cast<RenderOutput *>(lp);
+        if (out) {
+            handleRenderOutput(out);
+            return 0;
+        }
+        drainFrames();
         return 0;
     }
     case kMsgViewChanged:
@@ -2303,6 +2629,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        // Cancel the in-flight render first (the worker polls this through
+        // the cancel hook), then join it so no worker can touch Arb state or
+        // post to a destroyed window after this point.
+        ++g.generation;
+        g.liveGeneration.store(g.generation);
+        stopRenderWorker();
+        if (g.exportCancel)
+            g.exportCancel->store(true);
+        if (g.exportThread.joinable())
+            g.exportThread.join();
+        if (g.printCancel)
+            g.printCancel->store(true);
+        if (g.printThread.joinable())
+            g.printThread.join();
+        if (g.printDc) {
+            DeleteDC(g.printDc);
+            g.printDc = nullptr;
+        }
         if (g.bgBrush) {
             DeleteObject(g.bgBrush);
             g.bgBrush = nullptr;
@@ -2466,7 +2810,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         !exportPath.empty() || printView;
     ShowWindow(hwnd, headless ? SW_HIDE : show);
     UpdateWindow(hwnd);
-    gq_set_binding_mode(0);
+    // New documents use standard binding; loadJson() overrides this from the
+    // file's bindingNormal flag.
+    gq_set_binding_mode(1);
     if (!openPath.empty()) {
         std::string error;
         const bool ok = loadJson(toUtf8(openPath), error);

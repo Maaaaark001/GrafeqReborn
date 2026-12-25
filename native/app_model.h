@@ -11,6 +11,7 @@
 constexpr UINT kMsgRenderDone = WM_APP + 10;
 constexpr UINT kMsgViewChanged = WM_APP + 20;
 constexpr UINT kMsgExportDone = WM_APP + 30;
+constexpr UINT kMsgPrintDone = WM_APP + 31;
 
 struct RelationItem {
     std::string name;
@@ -36,7 +37,9 @@ struct GraphDoc {
     bool ticks = true;
     bool uncertain = true;
     bool blendColors = false;
-    bool bindingNormal = false;
+    // New documents use standard binding; a .gqs import or an older .gqjson
+    // that says bindingNormal=false keeps the compatibility reading.
+    bool bindingNormal = true;
     bool gpuPreview = true;
     COLORREF background = RGB(255, 255, 255);
     std::string path;

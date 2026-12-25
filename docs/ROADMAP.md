@@ -4,6 +4,51 @@ Review of the C++20 Win32/GDI + MSYS2 UCRT64 codebase (12,102 lines of first-par
 Priorities are ordered by *risk to the product's core promise* (a pixel painted `true` is
 always proven) and then by cost/benefit. Every item names a file:line.
 
+## Status after the 2026-12-26 fix round
+
+The items below were fixed and are covered by `ctest` (ABI test plus seven
+end-to-end checks, see README):
+
+- **P0-1** AA export no longer paints undecided sub-samples; `pixels_true`
+  counts only proven coverage, and the applied AA level is reported.
+- **P0-2** PNG and raw output work with non-ASCII paths; `gqcli` takes UTF-16
+  arguments through `wmain`, and every file open goes through `gq_fopen_utf8`.
+- **P0-3** tiles share one absolute deadline (up to 64 tiles, not 4), so the
+  wall clock matches the advertised budget and seams disappear.
+- **P0-4** renders run on one serial, joinable worker with generation-stamped
+  cancellation; interactive renders use a real 4 s budget.
+- **P0-5** standard binding is the default and the mode is snapshotted per
+  parse; a document carries its own `bindingNormal`.
+- **P0-6** the witness point, not the box centre, picks the pixel.
+- **P0-7** export builds its DIB with `CreateDIBSection(nullptr, ...)`, with no
+  screen DC.
+- **P0-8** the C ABI is versioned: `GQ_ABI_VERSION`, `gq_abi_version()` and a
+  `struct_size` prefix on `GqStats`.
+- **P1-1** compositing is single-pass (no five full-frame scratch buffers).
+- **P1-3** large renders split into up to 64 tiles.
+- **P1-4** a reduced AA level is reported as "requested Nx; memory budget".
+- **P1-5** PNG rows use adaptive filtering and carry a 96 DPI `pHYs` chunk.
+- **P2-3** no mutable global is shared with a detached thread any more.
+- **P2-6** the suite is wired into CTest; the tests need only the Python
+  standard library.
+- **P2-7** `tools/bootstrap_flint.sh` restores the pinned FLINT/OpenBLAS tree,
+  and CMake fails at configure time with an actionable message when it is
+  missing or `GQ_FLINT_STATIC` has no archive.
+- **P3-1** the status strip shows pointer coordinates.
+- **P3-7 / M2** `WM_DPICHANGED` re-creates the fonts and re-lays out the
+  controls for the new monitor scale.
+- Printing renders on a cancellable worker thread and uses the printable
+  area's aspect ratio instead of a fixed 4:3.
+
+Still open (not addressed in this round): **P1-2** per-box Arb temporaries,
+**P1-6** whole-frame re-render on every edit, **P2-1** splitting
+`native/main.cpp`, **P2-2** unifying the three render front-ends, **P2-4**
+structured diagnostics, **P2-5** JSON migration, and the **P3** product items
+(per-relation styling, provenance, animation, scriptable CLI).  The numeric
+gaps (gamma/root edge cases beyond the four fixed here, precision escalation
+for ill-conditioned boxes, exact gcd for real intervals) remain as described
+below.
+
 ---
 
 ## 中文摘要

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from PIL import Image, ImageChops
+from pngread import rgb_rows
 
 CLI = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).resolve().parents[1] / "release" / "gqcli.exe")
 GUI = sys.argv[2] if len(sys.argv) > 2 else str(Path(CLI).with_name("GrafeqReborn.exe"))
@@ -59,8 +59,10 @@ for mode in (None, "normal"):
 # Unparenthesised argument: sin2x remains sin(2x); compare rendered masks.
 a = render("y=sin2x", 0, 1, 0, 1, 80, 80, out=Path(tempfile.gettempdir()) / "gq_sin2a.png")[3]
 b = render("y=sin(2x)", 0, 1, 0, 1, 80, 80, out=Path(tempfile.gettempdir()) / "gq_sin2b.png")[3]
-diff = ImageChops.difference(Image.open(a).convert("RGBA"), Image.open(b).convert("RGBA")).getbbox()
-passed += check(diff is None, "sin2x = sin(2x) in both modes")
+wa, ha, ra = rgb_rows(a)
+wb, hb, rb = rgb_rows(b)
+same = wa == wb and ha == hb and all(x == y for x, y in zip(ra, rb))
+passed += check(same, "sin2x = sin(2x) in both modes")
 
 # Structurally identical operands are proven without independent interval bounds.
 for mode in (None, "normal"):
@@ -93,8 +95,12 @@ with tempfile.TemporaryDirectory() as td:
                            capture_output=True, text=True, timeout=30)
         red = 0
         if pp.exists():
-            red = sum(1 for px in Image.open(pp).convert("RGB").getdata()
-                      if px[0] > 200 and px[1] < 100)
+            w, h, rows = rgb_rows(pp)
+            for row in rows:
+                for x in range(w):
+                    r0, g0, b0 = row[x * 3], row[x * 3 + 1], row[x * 3 + 2]
+                    if r0 > 200 and g0 < 100:
+                        red += 1
         if normal:
             passed += check(r.returncode == 0 and red > 0, "gqjson bindingNormal=true uses normal binding")
         else:

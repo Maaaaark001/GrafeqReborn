@@ -5,7 +5,20 @@
 extern "C" {
 #endif
 
+/* ABI contract:
+   - Every `char *` in this API is UTF-8, including file paths.
+   - GqStats is versioned by its first field.  Set
+     `stats.struct_size = sizeof(GqStats)` before the first call; the library
+     writes only the fields that fit, so a caller compiled against an older
+     header keeps working.  A zero struct_size means "current size".
+   - gq_abi_version() reports the layout this binary was built with.
+   - Calls are independent unless stated otherwise; the only process-wide
+     state is the binding mode (gq_set_binding_mode) and the GPU cache. */
+#define GQ_ABI_VERSION 2
+int gq_abi_version(void);
+
 typedef struct GqStats {
+    int struct_size;      /* sizeof(GqStats) */
     int pixels_true;
     int pixels_uncertain;
     int pixels_complete;
@@ -52,7 +65,9 @@ int gq_parse(const char *relation,
              char *typebuf, int typebuf_size);
 
 /* Select function-application binding: 0 = compatibility (sin(x)^2 = sin(x^2)),
-   1 = normal mathematics ((sin x)^2).  Affects subsequent parses. */
+   1 = normal mathematics ((sin x)^2).  Affects subsequent parses; the mode is
+   snapshotted when a parse starts, so changing it mid-render cannot mix the
+   two readings inside one expression. */
 void gq_set_binding_mode(int normal);
 int gq_get_binding_mode(void);
 
@@ -90,6 +105,20 @@ int gq_render_ex(const char *relation,
                  char *errbuf, int errbuf_size,
                  char *typebuf, int typebuf_size,
                  GqStats *stats);
+
+/* Same as gq_render_ex, but polls cancel_cb during refinement.  A cancelled
+   render still returns 1, reports StopReason::Cancelled in *stats and leaves
+   a partial image in the output buffer; callers must not treat it as a
+   complete render. */
+int gq_render_ex_cancel(const char *relation,
+                        double xmin, double xmax, double ymin, double ymax,
+                        int width, int height, int timeout_ms, int max_depth,
+                        int antialias,
+                        GqCancelCallback cancel_cb, void *cancel_user,
+                        unsigned char *rgba_out, int rgba_size,
+                        char *errbuf, int errbuf_size,
+                        char *typebuf, int typebuf_size,
+                        GqStats *stats);
 
 /* Progressive render: the callback receives a complete full-canvas image
    after every refinement pass (coarse mosaic first, then finer).  Rendering

@@ -11,15 +11,33 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(GQ_SINGLE_FILE "Embed the FLINT runtime inside the executables" ON)
-# Default: link the static FLINT when third_party/flint-static holds one, and
-# fall back to the embedded-payload build when it does not.
+# Default: link the static FLINT when third_party/flint-static holds one.
+# GQ_FLINT_STATIC=OFF selects the embedded-DLL build instead; both choices are
+# explicit so the produced binary shape does not depend on which files happen
+# to exist on the build machine.
 option(GQ_FLINT_STATIC "Link FLINT from third_party/flint-static/lib/libflint.a" ON)
 set(GQ_FLINT_STATIC_LIB
   "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flint-static/lib/libflint.a")
 
 set(MSYS_UCRT "C:/msys64/ucrt64")
-set(FLINT_LOCAL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flint-ucrt64")
+set(FLINT_LOCAL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flint-ucrt64"
+    CACHE PATH "FLINT/Arb prefix (include/, lib/, bin/)")
 list(PREPEND CMAKE_PREFIX_PATH "${MSYS_UCRT}")
+
+# Fail at configure time with an actionable message instead of a link error
+# deep in the build.  tools/bootstrap_flint.sh fetches the pinned packages.
+if(NOT EXISTS "${FLINT_LOCAL}/include/flint/flint.h")
+  message(FATAL_ERROR
+    "FLINT/Arb headers not found under ${FLINT_LOCAL}.\n"
+    "Run tools/bootstrap_flint.sh on MSYS2 (see third_party/README.md), or\n"
+    "pass -DFLINT_LOCAL=<prefix> pointing at an existing FLINT install.")
+endif()
+if(GQ_FLINT_STATIC AND NOT EXISTS "${GQ_FLINT_STATIC_LIB}")
+  message(FATAL_ERROR
+    "GQ_FLINT_STATIC=ON but ${GQ_FLINT_STATIC_LIB} is missing.\n"
+    "Build the static FLINT (see third_party/README.md) or configure with\n"
+    "-DGQ_FLINT_STATIC=OFF to use the embedded-DLL build.")
+endif()
 
 include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/core
@@ -117,7 +135,7 @@ endif()
 # second static copy inside the process would mean two instances of the same
 # library.
 function(gq_embed_runtime target)
-  if(GQ_FLINT_STATIC AND EXISTS "${GQ_FLINT_STATIC_LIB}")
+  if(GQ_FLINT_STATIC)
     # Fully static: no payload, no delay load, no cache directory.  FLINT was
     # built with --disable-shared -ffunction-sections -fdata-sections, so
     # --gc-sections can drop every function this program never reaches; -s
@@ -153,6 +171,7 @@ endfunction()
 # Command-line front end.  It no longer depends on any GUI toolkit.
 add_executable(gqcli core/cli.cpp native/app.rc)
 target_compile_options(gqcli PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_options(gqcli PRIVATE -municode)
 target_link_libraries(gqcli PRIVATE gqcore)
 gq_embed_runtime(gqcli)
 
@@ -207,4 +226,35 @@ if(NOT GQ_SINGLE_FILE AND NOT GQ_FLINT_STATIC)
   add_custom_command(TARGET dist POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GQ_RUNTIME_DLLS} "${RELEASE_DIR}"
     VERBATIM)
+endif()
+# --------------------------------------------------------------------------
+# Regression tests (ctest).  The Python checks exercise the shipped binaries
+# end to end; the ABI test is compiled against the public C header and links
+# the same core library as the applications.
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_abi tests/test_abi.c)
+  target_compile_options(test_abi PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(test_abi PRIVATE gqcore)
+  gq_embed_runtime(test_abi)
+  add_test(NAME abi COMMAND $<TARGET_FILE:test_abi>)
+
+  set(GQ_CLI_TESTS
+    check_syntax
+    check_multiinv
+    check_inverse_diamond
+    check_rational_gcd
+    check_soundness
+  )
+  foreach(t IN LISTS GQ_CLI_TESTS)
+    add_test(NAME ${t}
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/${t}.py
+                     $<TARGET_FILE:gqcli>)
+  endforeach()
+  add_test(NAME check_binding
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_binding.py
+                   $<TARGET_FILE:gqcli> $<TARGET_FILE:GrafeqReborn>)
+  add_test(NAME check_polar
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_polar.py
+                   $<TARGET_FILE:GrafeqReborn>)
 endif()

@@ -1,27 +1,48 @@
 # Third-party runtime (local-only)
 
-The project builds against the MSYS2 UCRT64 FLINT/Arb and OpenBLAS packages.
-Their binary tree is intentionally **not committed** to Git (it is about
-100 MB and is reproducible from packages); it stays at:
+The project builds against MSYS2 UCRT64 FLINT/Arb and OpenBLAS.  Their binary
+tree is intentionally **not committed** to Git (it is about 100 MB and is
+reproducible from packages); it stays at:
 
 ```text
 third_party/flint-ucrt64/
-  include/
-  lib/
-  bin/
+  include/flint, include/openblas
+  lib/libflint.dll.a, libopenblas.dll.a
+  bin/libflint-24.dll, ...
 ```
 
-`CMakeLists.txt` points at that directory, and `release/` (also gitignored)
-contains the prebuilt executables plus the required runtime DLLs.
-
-To restore the dependency on a fresh checkout:
+## Restoring the dependency
 
 ```bash
-/c/msys64/usr/bin/bash.exe -lc \
-  'pacman -S --needed mingw-w64-ucrt-x86_64-flint mingw-w64-ucrt-x86_64-openblas'
+tools/bootstrap_flint.sh
 ```
 
-Then copy the installed UCRT64 `flint`/`openblas` headers, import libraries,
-and DLLs into `third_party/flint-ucrt64/{include,lib,bin}`.  The exact
-versions and licenses are recorded in `THIRD_PARTY_NOTICES.md` and
-`third_party/flint-licenses/`.
+The script runs `pacman -S --needed mingw-w64-ucrt-x86_64-flint
+mingw-w64-ucrt-x86_64-openblas` (MSYS2 at `/c/msys64` by default; override
+with `MSYS2_ROOT`), copies the headers, import libraries, DLLs and package
+licenses into `third_party/`, and prints the versions it installed.  The
+versions this project was tested against are recorded in
+`THIRD_PARTY_NOTICES.md` (FLINT 3.6.0, OpenBLAS 0.3.34).
+
+CMake fails at configure time with a clear message if the headers are missing
+or if `GQ_FLINT_STATIC=ON` but the static archive is absent.  To build against
+a FLINT install somewhere else, pass `-DFLINT_LOCAL=<prefix>`.
+
+## Optional fully-static FLINT
+
+`third_party/flint-static/lib/libflint.a` (plus static GMP/MPFR/zlib from the
+same MSYS2 tree) produces the small self-contained executables and is selected
+by default (`GQ_FLINT_STATIC=ON`).  It was built from the FLINT 3.6.0 source
+with:
+
+```text
+./configure --disable-shared --enable-static \
+            CFLAGS="-O2 -ffunction-sections -fdata-sections" \
+            --with-gmp=<ucrt64> --with-mpfr=<ucrt64>
+make
+```
+
+The static link uses `-Wl,--gc-sections -s`, so only the FLINT functions the
+program reaches are kept.  Without the archive, configure with
+`-DGQ_FLINT_STATIC=OFF` to get the embedded-DLL build (the DLLs are deflated
+into a resource and unpacked into a per-user cache at startup).

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <future>
+#include <limits>
 #include <map>
 #include <thread>
 
@@ -28,6 +29,7 @@ struct Renderer {
     bool keepState = false;
     int maxDepthSeen = 0;
     bool sawDepthCap = false;
+    bool wasCancelled = false;
     std::vector<unsigned char> state; // 0=false, 1=true, 2=uncertain
     unsigned long long evalCount = 0;
     bool timedOut = false;
@@ -68,7 +70,10 @@ struct Renderer {
                 leafRefine = false;
         state.assign(size_t(w) * size_t(h), 0);
         start = Clock::now();
-        if (o.timeout_ms < 0) {
+        if (o.deadline.time_since_epoch().count() != 0) {
+            noDeadline = false;
+            deadline = o.deadline;
+        } else if (o.timeout_ms < 0) {
             noDeadline = true;
             deadline = start;
         } else {
@@ -82,8 +87,12 @@ struct Renderer {
     }
 
     void evalCheck() {
-        if ((evalCount & 0xFFu) == 0 && expired())
+        if ((evalCount & 0x1Fu) != 0)
+            return;
+        if (expired())
             timedOut = true;
+        else if (opt.cancelled && opt.cancelled())
+            wasCancelled = true;
     }
 
     Tri evalPredicate(const Box &b) {
@@ -289,13 +298,37 @@ struct Renderer {
     // pixel (or one that passes between the centre and the edge) is simply
     // missed.  With leaf_refine on, the four quarter points back the centre
     // up, so a pixel the curve touches is drawn instead of being dropped.
-    bool sampleLeaf(const Box &b, bool &undecided) {
+    // Mark the pixel that contains a *proven* witness point.  The verdict
+    // "this box contains a solution" is established by a point sample, and
+    // the box can straddle a pixel boundary; marking the box centre (the old
+    // markCenterPixel) could paint a pixel that holds no solution at all.
+    void markPixelAt(double x, double y, unsigned char value) {
+        int j = int(std::floor((x - xmin) / dx));
+        int i = int(std::floor((topY - y) / dy));
+        j = std::max(0, std::min(w - 1, j));
+        i = std::max(0, std::min(h - 1, i));
+        unsigned char &s = state[size_t(i) * size_t(w) + size_t(j)];
+        if (value == 1)
+            s = 1;
+        else if (s != 1)
+            s = 2;
+    }
+
+    // sampleLeaf reports whether a point in the box satisfies the relation.
+    // `wx`/`wy` receive that point when the verdict came from a point
+    // sample (finite coordinates); the IVT branch proves existence without
+    // naming a point and leaves them non-finite.
+    bool sampleLeaf(const Box &b, bool &undecided, double &wx, double &wy) {
         undecided = false;
+        wx = wy = std::numeric_limits<double>::quiet_NaN();
         const double cx = 0.5 * (b.x0 + b.x1);
         const double cy = 0.5 * (b.y0 + b.y1);
         const Tri t = samplePoint(cx, cy);
-        if (t == Tri::True)
+        if (t == Tri::True) {
+            wx = cx;
+            wy = cy;
             return true;
+        }
         if (t == Tri::Unknown)
             undecided = true;
         if (equationIVT(b))
@@ -309,8 +342,11 @@ struct Renderer {
         for (int i = 0; i < 2; ++i) {
             for (int j = 0; j < 2; ++j) {
                 const Tri q = samplePoint(qx[j], qy[i]);
-                if (q == Tri::True)
+                if (q == Tri::True) {
+                    wx = qx[j];
+                    wy = qy[i];
                     return true;
+                }
                 if (q == Tri::Unknown)
                     undecided = true;
             }
@@ -318,16 +354,81 @@ struct Renderer {
         return false;
     }
 
+    // An undecided point sample can be a precision artefact rather than a
+    // true uncertainty: sin(1e6*x) or a pole column needs more than the
+    // default 80 bits to separate the enclosure from zero.  Retry the leaf
+    // at 160 then 320 bits before reporting the pixel as uncertain.  A
+    // decision at higher precision is still a proof, so the output never
+    // becomes less sound.
+    bool sampleLeafEscalated(const Box &b, bool &undecided, double &wx,
+                             double &wy) {
+        bool r = sampleLeaf(b, undecided, wx, wy);
+        if (r || !undecided)
+            return r;
+        const slong saved = evalPrecision();
+        static const slong levels[] = {160, 320};
+        for (slong prec : levels) {
+            setEvalPrecision(prec);
+            r = sampleLeaf(b, undecided, wx, wy);
+            if (r || !undecided)
+                break;
+        }
+        setEvalPrecision(saved);
+        return r;
+    }
+
     void handlePixelLeaf(const Box &b) {
-        bool undecided = false;
-        const bool inside = sampleLeaf(b, undecided);
         const unsigned char found = curveUncertain ? 2 : 1;
+        int px0, px1, py0, py1;
+        pixelRange(b, px0, px1, py0, py1);
+        if (px1 - px0 > 1 || py1 - py0 > 1) {
+            // A box smaller than a pixel can still straddle a pixel boundary.
+            // Testing the box's intersection with each pixel it touches
+            // decides the pixel that really holds the solution instead of
+            // marking the whole two-pixel band undecided (the grey diagonal
+            // of y = x).
+            for (int y = py0; y < py1; ++y) {
+                for (int x = px0; x < px1; ++x) {
+                    const double ix0 = std::max(b.x0, xmin + x * dx);
+                    const double ix1 = std::min(b.x1, xmin + (x + 1) * dx);
+                    const double iy0 = std::max(b.y0, topY - (y + 1) * dy);
+                    const double iy1 = std::min(b.y1, topY - y * dy);
+                    if (!(ix0 < ix1 && iy0 < iy1))
+                        continue;
+                    const Box ib{ix0, ix1, iy0, iy1};
+                    bool undecided = false;
+                    double wx = 0.0, wy = 0.0;
+                    const bool inside = sampleLeafEscalated(ib, undecided, wx, wy);
+                    if (inside) {
+                        if (std::isfinite(wx) && std::isfinite(wy))
+                            markPixelAt(wx, wy, found);
+                        else
+                            markCenterPixel(ib, found);
+                    } else if (undecided) {
+                        unsigned char &s =
+                            state[size_t(y) * size_t(w) + size_t(x)];
+                        if (s != 1)
+                            s = 2;
+                    }
+                }
+            }
+            return;
+        }
+        bool undecided = false;
+        double wx = 0.0, wy = 0.0;
+        const bool inside = sampleLeafEscalated(b, undecided, wx, wy);
         if (inside) {
-            markCenterPixel(b, found);
+            if (std::isfinite(wx) && std::isfinite(wy)) {
+                markPixelAt(wx, wy, found);
+            } else {
+                // IVT existence without a witness point, in a box that lies
+                // inside this one pixel.
+                markCenterPixel(b, found);
+            }
             return;
         }
         if (undecided) {
-            markCenterPixel(b, 2);
+            fillRect(b, 2);
             return;
         }
         // Definitely false everywhere we could look.  The usual reason the
@@ -339,7 +440,7 @@ struct Renderer {
     void renderBox(const Box &b, int depth) {
         if (depth > maxDepthSeen)
             maxDepthSeen = depth;
-        if (timedOut) {
+        if (timedOut || wasCancelled) {
             fillRect(b, 2);
             return;
         }
@@ -405,6 +506,10 @@ struct Renderer {
         // truncated render indistinguishable from a finished one.
         if (timedOut)
             res.stop_reason = StopReason::Timeout;
+        else if (wasCancelled) {
+            res.stop_reason = StopReason::Cancelled;
+            res.complete = false;
+        }
         else if (sawDepthCap)
             res.stop_reason = StopReason::DepthCap;
         else if (nu > 0)
@@ -426,13 +531,21 @@ struct Renderer {
         }
         if (opt.antialias > 1)
             shadeUncertainPixels(res, opt.antialias, opt.preview_antialias);
+        // Shading evaluates the relation again; if the budget ran out there,
+        // the result must not still claim to be complete.
+        if (timedOut && !res.timed_out) {
+            res.timed_out = true;
+            res.stop_reason = StopReason::Timeout;
+            res.complete = false;
+        }
     }
 
     // ---- progressive, breadth-first refinement ----
 
     bool pixelSatisfies(const Box &b) {
         bool undecided = false;
-        return sampleLeaf(b, undecided);
+        double wx = 0.0, wy = 0.0;
+        return sampleLeaf(b, undecided, wx, wy);
     }
 
     // Fraction of an n*n sub-sample grid inside a pixel that is definitely a
@@ -446,6 +559,10 @@ struct Renderer {
         int hits = 0;
         for (int j = 0; j < n; ++j) {
             for (int i = 0; i < n; ++i) {
+                if (expired()) {
+                    timedOut = true;
+                    return double(hits) / double(n * n);
+                }
                 const double sx = px + (i + 0.5) / n * dx - 0.5 * dx;
                 const double sy = py - ((j + 0.5) / n * dy - 0.5 * dy);
                 if (evalPredicate(Box{sx, sx, sy, sy}) == Tri::True)
@@ -463,6 +580,10 @@ struct Renderer {
                 const size_t p = (size_t(row) * size_t(w) + size_t(col)) * 4;
                 if (res.rgba[p + 3] != 105)
                     continue;
+                if (expired()) {
+                    timedOut = true;
+                    return;
+                }
                 const double cov = pixelCoverage(col, row, n);
                 const int a = int(255.0 * cov + 0.5);
                 // The preview never lets an undecided pixel vanish (the user
@@ -519,6 +640,13 @@ struct Renderer {
         }
         if (shade && opt.antialias > 1)
             shadeUncertainPixels(res, opt.antialias, opt.preview_antialias);
+        // Shading evaluates the relation again; if the budget ran out there,
+        // the result must not still claim to be complete.
+        if (timedOut && !res.timed_out) {
+            res.timed_out = true;
+            res.stop_reason = StopReason::Timeout;
+            res.complete = false;
+        }
     }
 
     bool runProgressive(RenderResult &res, double targetPercent,
@@ -572,6 +700,7 @@ struct Renderer {
                     continue;
                 }
                 if (depth >= maxDepth) {
+                    sawDepthCap = true;
                     resolvedUncertain.push_back(b);
                     continue;
                 }
@@ -618,6 +747,8 @@ struct Renderer {
             res.stop_reason = StopReason::Cancelled;
         else if (!frontier.empty())
             res.stop_reason = StopReason::TargetReached;
+        else if (sawDepthCap)
+            res.stop_reason = StopReason::DepthCap;
         else if (res.pixels_uncertain > 0)
             res.stop_reason = StopReason::LeafLimit;
         else
@@ -635,59 +766,74 @@ struct Renderer {
 } // namespace
 
 namespace {
-
 // Single-pass render.  Validation, threading and antialiasing belong to
 // renderRelation; this only fills `out` for the options it is handed.
 bool renderCore(const Relation &rel, const RenderOptions &opts, RenderResult &out) {
     out = RenderResult{};
     if (!rel.root)
         return false;
-    // Large one-shot renders (export / gqcli render) are split into the four
-    // quadtree children of the root when both dimensions are even, so the
-    // four rectangle roots are pixel-aligned and classify exactly like the
-    // single-thread quadtree.  Small/odd images and single-core machines stay
-    // on the simple single-thread path.
+    // Large one-shot renders (export / gqcli render) are split into
+    // pixel-aligned tiles, each the quadtree node at depth `splitDepth`, so a
+    // tile classifies exactly like the single-thread quadtree would.  The
+    // old 4-way split capped scaling at four threads; this uses up to 64
+    // tiles (a 3-level split), bounded by the core count.  Small/odd images
+    // and single-core machines stay on the single-thread path.
     const unsigned hwThreads = std::thread::hardware_concurrency();
     const long long pixels = 1LL * opts.width * opts.height;
     const bool forceSingle = std::getenv("GQ_SINGLE_THREAD") != nullptr;
-    const bool canSplit = !forceSingle && hwThreads >= 2 &&
-        pixels >= 120LL * 120LL && (opts.width % 2) == 0 && (opts.height % 2) == 0;
-    if (canSplit) {
+    int splitDepth = 0;
+    if (!forceSingle && hwThreads >= 2 && pixels >= 120LL * 120LL) {
+        const int want = int(hwThreads < 64 ? hwThreads : 64);
+        while (splitDepth < 3) {
+            const int next = splitDepth + 1;
+            const int side = 1 << next;
+            if ((opts.width % side) != 0 || (opts.height % side) != 0)
+                break;
+            if ((side * side) >= want)
+                break;
+            splitDepth = next;
+        }
+    }
+    if (splitDepth > 0) {
+        const int side = 1 << splitDepth;
+        const int tiles = side * side;
+        const int tw = opts.width / side;
+        const int th = opts.height / side;
         struct Part {
             int col0 = 0;
             int row0 = 0;
             RenderResult res;
         };
         const auto t0 = Clock::now();
-        const double xm = 0.5 * (opts.xmin + opts.xmax);
-        const double ym = 0.5 * (opts.ymin + opts.ymax);
-        const int cw = opts.width / 2;
-        const int ch = opts.height / 2;
-        const Box cells[4] = {
-            {opts.xmin, xm, opts.ymin, ym},
-            {xm, opts.xmax, opts.ymin, ym},
-            {opts.xmin, xm, ym, opts.ymax},
-            {xm, opts.xmax, ym, opts.ymax},
-        };
+        const double twx = (opts.xmax - opts.xmin) / side;
+        const double twy = (opts.ymax - opts.ymin) / side;
         std::vector<std::future<Part>> futures;
-        futures.reserve(4);
-        for (int cy = 0; cy < 2; ++cy) {
-            for (int cx = 0; cx < 2; ++cx) {
+        futures.reserve(std::size_t(tiles));
+        for (int ty = 0; ty < side; ++ty) {
+            for (int tx = 0; tx < side; ++tx) {
                 RenderOptions sub = opts;
-                const Box &cell = cells[cy * 2 + cx];
-                sub.xmin = cell.x0; sub.xmax = cell.x1;
-                sub.ymin = cell.y0; sub.ymax = cell.y1;
-                sub.width = cw; sub.height = ch;
-                const int col0 = cx * cw;
-                // cells[cy*2+cx] uses y = ymin..ym for cy=0 (bottom of
-                // the image), so its image rows are the lower half.
-                const int row0 = (1 - cy) * ch;
+                // Every tile shares one absolute deadline: a per-tile timeout
+                // would let the wall clock run to tiles x budget and leave
+                // seams where tiles stop at different depths.
+                if (sub.deadline.time_since_epoch().count() == 0 &&
+                    opts.timeout_ms >= 0)
+                    sub.deadline = t0 + std::chrono::milliseconds(opts.timeout_ms);
+                sub.xmin = opts.xmin + tx * twx;
+                sub.xmax = sub.xmin + twx;
+                // ty = 0 is the bottom tile (ymin..), matching the quadtree
+                // order, so its image rows are the last `th` rows.
+                sub.ymin = opts.ymin + ty * twy;
+                sub.ymax = sub.ymin + twy;
+                sub.width = tw;
+                sub.height = th;
+                const int col0 = tx * tw;
+                const int row0 = (side - 1 - ty) * th;
                 futures.push_back(std::async(std::launch::async,
-                    [&rel, sub, col0, row0] {
+                    [&rel, sub, col0, row0, splitDepth] {
                 Part part;
                 part.col0 = col0;
                 part.row0 = row0;
-                Renderer renderer(rel, sub, 1);
+                Renderer renderer(rel, sub, splitDepth);
                 renderer.run(part.res);
                 return part;
                 }));
@@ -711,6 +857,9 @@ bool renderCore(const Relation &rel, const RenderOptions &opts, RenderResult &ou
             out.timed_out = out.timed_out || part.res.timed_out;
             if (part.res.stop_reason == StopReason::Timeout)
                 out.stop_reason = StopReason::Timeout;
+            else if (part.res.stop_reason == StopReason::Cancelled &&
+                     out.stop_reason != StopReason::Timeout)
+                out.stop_reason = StopReason::Cancelled;
             else if (part.res.stop_reason == StopReason::DepthCap &&
                      out.stop_reason != StopReason::Timeout)
                 out.stop_reason = StopReason::DepthCap;
@@ -740,7 +889,9 @@ bool renderCore(const Relation &rel, const RenderOptions &opts, RenderResult &ou
         }
         if (out.stop_reason == StopReason::Unknown)
             out.stop_reason = StopReason::FrontierExhausted;
-        out.complete = allComplete && out.pixels_uncertain == 0;
+        out.complete = allComplete && out.pixels_uncertain == 0 &&
+                       !out.timed_out &&
+                       out.stop_reason != StopReason::Cancelled;
         out.time_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         out.type = relationTypeName(rel);
         return true;
@@ -838,7 +989,10 @@ bool renderRelation(const Relation &rel, const RenderOptions &opts, RenderResult
                     if (s == 1)
                         sum += 255;
                     else if (s == 2) {
-                        sum += 128;
+                        // An undecided sub-sample is not evidence of coverage.
+                        // Counting it (the old +128) painted pixels the
+                        // interval test could not prove and made the reported
+                        // "measured coverage" a guess.
                         undecided = true;
                     }
                 }
@@ -863,7 +1017,8 @@ bool renderRelation(const Relation &rel, const RenderOptions &opts, RenderResult
         }
     }
     out.pixels_complete = int(n) - out.pixels_uncertain;
-    out.complete = out.pixels_uncertain == 0 && !out.timed_out;
+    out.complete = out.pixels_uncertain == 0 && !out.timed_out &&
+                   out.stop_reason != StopReason::Cancelled;
     return true;
 }
 

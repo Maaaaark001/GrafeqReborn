@@ -3,6 +3,7 @@
 #include "gpu_preview.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace {
@@ -49,6 +50,40 @@ int gq_parse(const char *relation,
     return 1;
 }
 
+static void storeStats(GqStats *stats, const gq::RenderResult &res) {
+    if (!stats)
+        return;
+    const int callerSize = stats->struct_size;
+    const int cap = (callerSize <= 0 || callerSize > int(sizeof(GqStats)))
+                        ? int(sizeof(GqStats))
+                        : callerSize;
+    auto fits = [cap](std::size_t off, std::size_t len) {
+        return off + len <= std::size_t(cap);
+    };
+#define GQ_SET(field, value)                                                   \
+    do {                                                                       \
+        if (fits(offsetof(GqStats, field), sizeof(stats->field)))              \
+            stats->field = (value);                                            \
+    } while (0)
+    GQ_SET(struct_size, int(sizeof(GqStats)));
+    GQ_SET(pixels_true, res.pixels_true);
+    GQ_SET(pixels_uncertain, res.pixels_uncertain);
+    GQ_SET(pixels_complete, res.pixels_complete);
+    GQ_SET(pixels_partial, res.pixels_partial);
+    GQ_SET(complete, res.complete ? 1 : 0);
+    GQ_SET(timed_out, res.timed_out ? 1 : 0);
+    GQ_SET(stop_reason, int(res.stop_reason));
+    GQ_SET(max_depth_reached, res.max_depth_reached);
+    GQ_SET(antialias, res.antialias_applied);
+    GQ_SET(eval_count, res.eval_count);
+    GQ_SET(time_ms, res.time_ms);
+#undef GQ_SET
+}
+
+int gq_abi_version(void) {
+    return GQ_ABI_VERSION;
+}
+
 static int renderCommon(const char *relation,
               double xmin, double xmax, double ymin, double ymax,
               int width, int height, int timeout_ms, int max_depth,
@@ -56,13 +91,18 @@ static int renderCommon(const char *relation,
               unsigned char *rgba_out, int rgba_size,
               char *errbuf, int errbuf_size,
               char *typebuf, int typebuf_size,
-              GqStats *stats) {
+              GqStats *stats,
+              GqCancelCallback cancel_cb = nullptr,
+              void *cancel_user = nullptr) {
     if (errbuf && errbuf_size > 0)
         errbuf[0] = '\0';
     if (typebuf && typebuf_size > 0)
         typebuf[0] = '\0';
-    if (stats)
+    if (stats) {
+        const int callerSize = stats->struct_size;
         std::memset(stats, 0, sizeof(*stats));
+        stats->struct_size = callerSize;
+    }
     if (!relation) {
         copyText("missing relation", errbuf, errbuf_size);
         return 0;
@@ -86,6 +126,11 @@ static int renderCommon(const char *relation,
     // flat tint on undecided pixels.
     opts.antialias = antialias < 1 ? 1 : antialias;
     opts.preview_antialias = false;
+    if (cancel_cb) {
+        opts.cancelled = [cancel_cb, cancel_user]() {
+            return cancel_cb(cancel_user) != 0;
+        };
+    }
     gq::RenderResult res;
     if (!gq::renderRelation(rel, opts, res)) {
         copyText("rendering failed", errbuf, errbuf_size);
@@ -98,19 +143,7 @@ static int renderCommon(const char *relation,
     }
     std::memcpy(rgba_out, res.rgba.data(), need);
     copyText(gq::relationTypeName(rel), typebuf, typebuf_size);
-    if (stats) {
-        stats->pixels_true = res.pixels_true;
-        stats->pixels_uncertain = res.pixels_uncertain;
-        stats->pixels_complete = res.pixels_complete;
-        stats->pixels_partial = res.pixels_partial;
-        stats->complete = res.complete ? 1 : 0;
-        stats->timed_out = res.timed_out ? 1 : 0;
-        stats->stop_reason = int(res.stop_reason);
-        stats->max_depth_reached = res.max_depth_reached;
-        stats->antialias = res.antialias_applied;
-        stats->eval_count = res.eval_count;
-        stats->time_ms = res.time_ms;
-    }
+    storeStats(stats, res);
     return 1;
 }
 
@@ -205,19 +238,7 @@ static int renderProgressiveCommon(const char *relation,
             std::memcpy(rgba_out, res.rgba.data(), bytes);
     }
     copyText(gq::relationTypeName(rel), typebuf, typebuf_size);
-    if (stats) {
-        stats->pixels_true = res.pixels_true;
-        stats->pixels_uncertain = res.pixels_uncertain;
-        stats->pixels_complete = res.pixels_complete;
-        stats->pixels_partial = res.pixels_partial;
-        stats->complete = res.complete ? 1 : 0;
-        stats->timed_out = res.timed_out ? 1 : 0;
-        stats->stop_reason = int(res.stop_reason);
-        stats->max_depth_reached = res.max_depth_reached;
-        stats->antialias = res.antialias_applied;
-        stats->eval_count = res.eval_count;
-        stats->time_ms = res.time_ms;
-    }
+    storeStats(stats, res);
     return 1;
 }
 
@@ -257,6 +278,21 @@ int gq_render_ex(const char *relation,
                         timeout_ms, max_depth, antialias, rgba_out,
                         rgba_size, errbuf, errbuf_size, typebuf, typebuf_size,
                         stats);
+}
+
+int gq_render_ex_cancel(const char *relation,
+                        double xmin, double xmax, double ymin, double ymax,
+                        int width, int height, int timeout_ms, int max_depth,
+                        int antialias,
+                        GqCancelCallback cancel_cb, void *cancel_user,
+                        unsigned char *rgba_out, int rgba_size,
+                        char *errbuf, int errbuf_size,
+                        char *typebuf, int typebuf_size,
+                        GqStats *stats) {
+    return renderCommon(relation, xmin, xmax, ymin, ymax, width, height,
+                        timeout_ms, max_depth, antialias, rgba_out,
+                        rgba_size, errbuf, errbuf_size, typebuf, typebuf_size,
+                        stats, cancel_cb, cancel_user);
 }
 
 const char *gq_stop_reason_name(int reason) {

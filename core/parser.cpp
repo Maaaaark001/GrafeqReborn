@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <atomic>
@@ -800,7 +801,7 @@ std::string preprocessRelation(std::string s) {
 
 class Parser {
 public:
-    explicit Parser(const std::string &src) : src_(src) {}
+    Parser(const std::string &src, BindingMode mode) : src_(src), mode_(mode) {}
 
     bool parse(Relation &out, ParseError &err) {
         src_ = preprocessRelation(src_);
@@ -860,10 +861,21 @@ public:
 
 private:
     std::string src_;
+    // Snapshot of the binding rule taken when parsing starts.  Reading the
+    // process-wide mode here (the old behaviour) let a concurrent
+    // setBindingMode() switch rules in the middle of one expression.
+    BindingMode mode_ = BindingMode::Compat;
     std::vector<Token> toks_;
     size_t idx_ = 0;
     ParseError err_;
     bool stopAtBar_ = false;
+    int depth_ = 0;
+
+    struct DepthGuard {
+        int &depth;
+        explicit DepthGuard(int &d) : depth(d) { ++depth; }
+        ~DepthGuard() { --depth; }
+    };
 
     std::shared_ptr<Expr> rewriteMultis(const std::shared_ptr<Expr> &e) {
         if (!e)
@@ -1032,10 +1044,12 @@ private:
                 t.type = TokType::Number;
                 t.text = src_.substr(start, i - start);
                 char *end = nullptr;
+                errno = 0;
                 t.number = std::strtod(t.text.c_str(), &end);
-                if (!end || *end != '\0') {
+                if (!end || *end != '\0' || errno == ERANGE ||
+                    !std::isfinite(t.number)) {
                     err_.pos = int(start);
-                    err_.message = "invalid number '" + t.text + "'";
+                    err_.message = "number out of range '" + t.text + "'";
                     return false;
                 }
                 toks_.push_back(t);
@@ -1325,6 +1339,13 @@ private:
     }
 
     std::shared_ptr<Expr> parseUnary() {
+        // Every nested expression (parentheses, unary chains, power towers,
+        // function arguments) passes through here, so one guard bounds the
+        // whole recursive descent.
+        DepthGuard guard(depth_);
+        if (depth_ > kMaxExpressionDepth)
+            fail("expression nesting too deep (limit " +
+                 std::to_string(kMaxExpressionDepth) + ")");
         if (matchOp("+"))
             return parseUnary();
         if (matchOp("-"))
@@ -1449,7 +1470,7 @@ private:
             // belongs to the argument: sin(x-9)^2 is sin((x-9)^2), while
             // sin^2(x-9) is (sin(x-9))^2.  Floor/if/etc. keep the ordinary
             // postfix-power meaning (floor(x)^2 = (floor x)^2).
-            if (getBindingMode() == BindingMode::Compat &&
+            if (mode_ == BindingMode::Compat &&
                 args.size() == 1 && absorbsFollowingPower(kind) &&
                 matchOp("^")) {
                 args[0] = makeBinary(NodeKind::Pow, args[0], parseUnary());
@@ -1970,6 +1991,9 @@ private:
         if (e->kind == NodeKind::Param) {
             auto it = defs.find(e->paramName);
             if (it != defs.end() && !active.count(e->paramName)) {
+                if (int(active.size()) >= kMaxExpressionDepth)
+                    fail("parameter definitions nest too deeply (limit " +
+                         std::to_string(kMaxExpressionDepth) + ")");
                 active.insert(e->paramName);
                 auto result = substituteParams(it->second, defs, active);
                 active.erase(e->paramName);
@@ -2095,7 +2119,8 @@ std::vector<std::shared_ptr<Expr>> expandSetBranches(const std::shared_ptr<Expr>
 
 } // namespace
 
-bool parseRelation(const std::string &source, Relation &out, ParseError &err) {
+bool parseRelation(const std::string &source, Relation &out, ParseError &err,
+                   BindingMode mode) {
     err = ParseError{};
     const std::string pre = preprocessRelation(source);
     std::size_t plusMinus = 0;
@@ -2111,7 +2136,7 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err) {
                  ++bit, p += 1) {
                 variant.replace(p, 3, ((mask >> bit) & 1) ? "+" : "-");
             }
-            Parser parser(variant);
+            Parser parser(variant, mode);
             Relation part;
             ParseError partErr;
             if (!parser.parse(part, partErr)) {
@@ -2132,10 +2157,10 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err) {
         std::string variant = pre;
         for (std::size_t p = 0; (p = variant.find("+/-", p)) != std::string::npos;)
             variant.replace(p, 3, "+");
-        Parser parser(variant);
+        Parser parser(variant, mode);
         return parser.parse(out, err);
     }
-    Parser parser(source);
+    Parser parser(source, mode);
     if (!parser.parse(out, err))
         return false;
     bool ok = true;

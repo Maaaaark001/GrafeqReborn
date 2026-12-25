@@ -14,6 +14,24 @@
 
 namespace gq {
 
+namespace {
+thread_local slong gEvalPrec = kPrec;
+}
+
+void setEvalPrecision(slong bits) {
+    // Clamp to a sane range: 53 bits is double precision, 2048 bits is
+    // plenty for any expression this renderer will ever see.
+    if (bits < 53)
+        bits = 53;
+    if (bits > 2048)
+        bits = 2048;
+    gEvalPrec = bits;
+}
+
+slong evalPrecision() {
+    return gEvalPrec;
+}
+
 Eval::Eval() {
     arb_init(v);
     arb_zero(v);
@@ -60,8 +78,8 @@ void arbBounds(const arb_t x, double *lo, double *hi) {
     arf_t a, b;
     arf_init(a);
     arf_init(b);
-    arb_get_lbound_arf(a, x, kPrec);
-    arb_get_ubound_arf(b, x, kPrec);
+    arb_get_lbound_arf(a, x, gEvalPrec);
+    arb_get_ubound_arf(b, x, gEvalPrec);
     if (lo) *lo = arf_get_d(a, ARF_RND_FLOOR);
     if (hi) *hi = arf_get_d(b, ARF_RND_CEIL);
     arf_clear(a);
@@ -95,7 +113,7 @@ void setInterval(Eval &e, double lo, double hi) {
         arb_t b;
         arb_init(b);
         arb_set_d(b, hi);
-        arb_union(e.v, e.v, b, kPrec);
+        arb_union(e.v, e.v, b, gEvalPrec);
         arb_clear(b);
     }
     e.dom = Domain::Full;
@@ -186,6 +204,41 @@ bool isIntegerNumber(const Expr &e, double *value) {
     return true;
 }
 
+// True when every value the expression can take on any box is an integer:
+// floor(y), round(x), x - floor(x) ...  The interval hull of such an
+// expression is [k, m] with k and m integers, and the Gamma of every value in
+// it is an integer factorial, so the hull of the endpoint factorials is sound.
+// Without this check the same hull would be applied to an ordinary interval
+// such as [1.2, 1.4], whose floor/ceil are 1 and 2 but whose Gamma range
+// [0.8856, 1] is not covered by [fac(0), fac(1)] = [1, 1].
+bool isIntegerValued(const Expr &e) {
+    switch (e.kind) {
+    case NodeKind::Number:
+        return std::isfinite(e.number) && std::floor(e.number) == e.number;
+    case NodeKind::Floor:
+    case NodeKind::Ceil:
+    case NodeKind::Round:
+    case NodeKind::RoundDown:
+    case NodeKind::Trunc:
+    case NodeKind::Sign:
+        return true;
+    case NodeKind::Neg:
+        return e.args.size() == 1 && e.args[0] && isIntegerValued(*e.args[0]);
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul: {
+        if (e.args.empty())
+            return false;
+        for (const auto &a : e.args)
+            if (!a || !isIntegerValued(*a))
+                return false;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 // Arb stores balls (centre +/- radius), so an even power of an interval that
 // crosses zero comes back as a ball around zero with a negative lower bound
 // (for example [-3,3]^2 -> 0 +/- 9).  That loses the fact that x^2 >= 0 and
@@ -199,14 +252,14 @@ void powIntegerInterval(arb_t out, const arb_t a, unsigned long n) {
         return;
     }
     if (arb_is_exact(a)) {
-        arb_pow_ui(out, a, n, kPrec);
+        arb_pow_ui(out, a, n, gEvalPrec);
         return;
     }
     arf_t loArf, hiArf;
     arf_init(loArf);
     arf_init(hiArf);
-    arb_get_lbound_arf(loArf, a, kPrec);
-    arb_get_ubound_arf(hiArf, a, kPrec);
+    arb_get_lbound_arf(loArf, a, gEvalPrec);
+    arb_get_ubound_arf(hiArf, a, gEvalPrec);
     const double dlo = arf_get_d(loArf, ARF_RND_FLOOR);
     const double dhi = arf_get_d(hiArf, ARF_RND_CEIL);
     arf_clear(loArf);
@@ -236,7 +289,7 @@ void powIntegerInterval(arb_t out, const arb_t a, unsigned long n) {
         hi = up(std::pow(dhi, static_cast<double>(n)));
     }
     if (!std::isfinite(lo) || !std::isfinite(hi)) {
-        arb_pow_ui(out, a, n, kPrec);
+        arb_pow_ui(out, a, n, gEvalPrec);
         return;
     }
     arb_set_d(out, lo);
@@ -244,7 +297,7 @@ void powIntegerInterval(arb_t out, const arb_t a, unsigned long n) {
         arb_t top;
         arb_init(top);
         arb_set_d(top, hi);
-        arb_union(out, out, top, kPrec);
+        arb_union(out, out, top, gEvalPrec);
         arb_clear(top);
     }
 }
@@ -257,6 +310,137 @@ bool intervalHoldsInteger(const arb_t x) {
     if (!std::isfinite(lo) || !std::isfinite(hi))
         return true;
     return std::ceil(lo) <= std::floor(hi);
+}
+
+// Exact rational value of an expression built only from literals and
+// arithmetic.  Recognises constant exponents such as 1/3 so a negative base
+// can take the real odd-root branch instead of being declared undefined.
+bool exactRationalValue(const Expr &e, fmpq_t out) {
+    switch (e.kind) {
+    case NodeKind::Number: {
+        const double v = e.number;
+        if (!std::isfinite(v))
+            return false;
+        int exp2 = 0;
+        const double m = std::frexp(v, &exp2);
+        // v = m * 2^exp2 with |m| in [0.5, 1); m * 2^53 is an integer.
+        const long long mant = std::llround(m * 9007199254740992.0);
+        fmpz_t num, den;
+        fmpz_init(num);
+        fmpz_init(den);
+        fmpz_set_si(num, mant);
+        fmpz_one(den);
+        const int shift = exp2 - 53;
+        if (shift >= 0)
+            fmpz_mul_2exp(num, num, static_cast<flint_bitcnt_t>(shift));
+        else
+            fmpz_mul_2exp(den, den, static_cast<flint_bitcnt_t>(-shift));
+        fmpq_set_fmpz_frac(out, num, den);
+        fmpz_clear(num);
+        fmpz_clear(den);
+        return true;
+    }
+    case NodeKind::Neg: {
+        if (e.args.size() != 1 || !exactRationalValue(*e.args[0], out))
+            return false;
+        fmpq_neg(out, out);
+        return true;
+    }
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Div: {
+        if (e.args.size() != 2)
+            return false;
+        fmpq_t a, b;
+        fmpq_init(a);
+        fmpq_init(b);
+        bool ok = exactRationalValue(*e.args[0], a) &&
+                  exactRationalValue(*e.args[1], b);
+        if (ok) {
+            if (e.kind == NodeKind::Add)
+                fmpq_add(out, a, b);
+            else if (e.kind == NodeKind::Sub)
+                fmpq_sub(out, a, b);
+            else if (e.kind == NodeKind::Mul)
+                fmpq_mul(out, a, b);
+            else if (fmpq_is_zero(b))
+                ok = false;
+            else
+                fmpq_div(out, a, b);
+        }
+        fmpq_clear(a);
+        fmpq_clear(b);
+        return ok;
+    }
+    case NodeKind::Pow: {
+        if (e.args.size() != 2)
+            return false;
+        fmpq_t a, b;
+        fmpq_init(a);
+        fmpq_init(b);
+        bool ok = exactRationalValue(*e.args[0], a) &&
+                  exactRationalValue(*e.args[1], b);
+        if (ok) {
+            if (!fmpz_is_one(fmpq_denref(b)) ||
+                !fmpz_fits_si(fmpq_numref(b)) ||
+                std::labs(fmpz_get_si(fmpq_numref(b))) > 64)
+                ok = false;
+            else
+                fmpq_pow_si(out, a, fmpz_get_si(fmpq_numref(b)));
+        }
+        fmpq_clear(a);
+        fmpq_clear(b);
+        return ok;
+    }
+    default:
+        return false;
+    }
+}
+
+// Range of b^(p/q) over `base` when q is odd and p/q is in lowest terms.
+// Returns false when the range cannot be bounded (base contains 0 and p < 0).
+bool oddRationalPower(const arb_t base, slong p, ulong q, arb_t out) {
+    if (q == 0 || (q % 2) == 0)
+        return false;
+    if (p < 0 && arb_contains_zero(base))
+        return false;
+    arb_t absb, root, mag;
+    arb_init(absb);
+    arb_init(root);
+    arb_init(mag);
+    arb_abs(absb, base);
+    arb_root_ui(root, absb, q, gEvalPrec);
+    fmpz_t pe;
+    fmpz_init(pe);
+    fmpz_set_si(pe, p);
+    arb_pow_fmpz(mag, root, pe, gEvalPrec);
+    fmpz_clear(pe);
+    bool ok = arb_is_finite(mag);
+    if (ok) {
+        const bool oddP = (p % 2) != 0;
+        if (arb_is_negative(base)) {
+            if (oddP)
+                arb_neg(out, mag);
+            else
+                arb_set(out, mag);
+        } else if (arb_is_positive(base) || arb_is_zero(base)) {
+            arb_set(out, mag);
+        } else if (oddP) {
+            // Base straddles zero: the odd root keeps the sign of the base.
+            arb_t lo;
+            arb_init(lo);
+            arb_neg(lo, mag);
+            arb_union(out, lo, mag, gEvalPrec);
+            arb_clear(lo);
+        } else {
+            arb_set(out, mag);
+        }
+    }
+    arb_clear(absb);
+    arb_clear(root);
+    arb_clear(mag);
+    return ok;
 }
 
 Eval evalPower(const Expr &baseExpr, const Expr &expExpr, const Box &box) {
@@ -285,7 +469,7 @@ Eval evalPower(const Expr &baseExpr, const Expr &expExpr, const Box &box) {
             return makePartial();
         }
         powIntegerInterval(out.v, base.v, n);
-        arb_inv(out.v, out.v, kPrec);
+        arb_inv(out.v, out.v, gEvalPrec);
         if (!arb_is_finite(out.v))
             out.dom = Domain::Partial;
         return out;
@@ -297,10 +481,44 @@ Eval evalPower(const Expr &baseExpr, const Expr &expExpr, const Box &box) {
     if (base.dom != Domain::Full || exp.dom != Domain::Full)
         return makePartial();
 
+    // A constant rational exponent with an odd denominator is real for
+    // negative bases too (x^(1/3) is the cube root), so handle it before the
+    // positive-base-only path.  A variable exponent keeps the conservative
+    // treatment below: only isolated rational exponents are real.
+    {
+        fmpq_t qexp;
+        fmpq_init(qexp);
+        const bool rationalOdd =
+            exactRationalValue(expExpr, qexp) &&
+            fmpz_is_odd(fmpq_denref(qexp));
+        if (rationalOdd) {
+            const bool small =
+                fmpz_fits_si(fmpq_denref(qexp)) &&
+                fmpz_fits_si(fmpq_numref(qexp)) &&
+                fmpz_get_ui(fmpq_denref(qexp)) <= 4096 &&
+                std::labs(fmpz_get_si(fmpq_numref(qexp))) <= 4096;
+            if (small) {
+                const ulong q = fmpz_get_ui(fmpq_denref(qexp));
+                const slong p = fmpz_get_si(fmpq_numref(qexp));
+                Eval out;
+                out.dom = base.dom;
+                if (oddRationalPower(base.v, p, q, out.v)) {
+                    fmpq_clear(qexp);
+                    if (!arb_is_finite(out.v))
+                        out.dom = Domain::Partial;
+                    return out;
+                }
+            }
+            fmpq_clear(qexp);
+            return makePartial();
+        }
+        fmpq_clear(qexp);
+    }
+
     // Real powers with a non-integer exponent need a positive base.
     if (arb_is_positive(base.v)) {
         Eval out;
-        arb_pow(out.v, base.v, exp.v, kPrec);
+        arb_pow(out.v, base.v, exp.v, gEvalPrec);
         if (!arb_is_finite(out.v))
             out.dom = Domain::Partial;
         return out;
@@ -340,7 +558,7 @@ Eval evalDomainUnary(const Expr &e, const Box &box, NodeKind kind) {
             return makeEmpty();
         if (!arb_is_nonnegative(x.v))
             return makePartial();
-        arb_sqrt(out.v, x.v, kPrec);
+        arb_sqrt(out.v, x.v, gEvalPrec);
         break;
     case NodeKind::Log:
     case NodeKind::Log10:
@@ -349,9 +567,9 @@ Eval evalDomainUnary(const Expr &e, const Box &box, NodeKind kind) {
         if (!arb_is_positive(x.v))
             return makePartial();
         if (kind == NodeKind::Log10)
-            arb_log_base_ui(out.v, x.v, 10, kPrec);
+            arb_log_base_ui(out.v, x.v, 10, gEvalPrec);
         else
-            arb_log(out.v, x.v, kPrec);
+            arb_log(out.v, x.v, gEvalPrec);
         break;
     case NodeKind::Asin:
     case NodeKind::Acos: {
@@ -362,9 +580,9 @@ Eval evalDomainUnary(const Expr &e, const Box &box, NodeKind kind) {
         if (lo < -1.0 || hi > 1.0)
             return makePartial();
         if (kind == NodeKind::Asin)
-            arb_asin(out.v, x.v, kPrec);
+            arb_asin(out.v, x.v, gEvalPrec);
         else
-            arb_acos(out.v, x.v, kPrec);
+            arb_acos(out.v, x.v, gEvalPrec);
         break;
     }
     case NodeKind::Acosh: {
@@ -374,7 +592,7 @@ Eval evalDomainUnary(const Expr &e, const Box &box, NodeKind kind) {
             return makeEmpty();
         if (lo < 1.0)
             return makePartial();
-        arb_acosh(out.v, x.v, kPrec);
+        arb_acosh(out.v, x.v, gEvalPrec);
         break;
     }
     case NodeKind::Atanh: {
@@ -384,7 +602,7 @@ Eval evalDomainUnary(const Expr &e, const Box &box, NodeKind kind) {
             return makeEmpty();
         if (lo <= -1.0 || hi >= 1.0)
             return makePartial();
-        arb_atanh(out.v, x.v, kPrec);
+        arb_atanh(out.v, x.v, gEvalPrec);
         break;
     }
     default:
@@ -422,18 +640,20 @@ struct EvalDepthGuard {
 
 } // namespace
 
-// floor(y)! hands Gamma an interval of whole integers, so Gamma is only ever
-// evaluated at those integers and the image is the hull of their factorials.
-// Factorial is non-decreasing from k = 1, so two exact fmpz values give a
-// tight and sound hull; without this Arb's general gamma walks the interval
-// and every box that straddles an integer pays for it, which dominated
-// piecewise-factorial relations.
+// When the argument is an interval of whole integers (for example floor(y)!),
+// Gamma is only ever evaluated at those integers and the image is the hull of
+// their factorials.  Gamma is increasing for x >= 2, so the hull of the two
+// endpoint factorials is a sound superset there.  For intervals that touch
+// [1,2) the hull is NOT sound: Gamma(1.5) = 0.8862 lies below Gamma(1) = 1,
+// so those fall through to arb_gamma.  Without this shortcut Arb's general
+// gamma walks the interval and every box that straddles an integer pays for
+// it, which dominated piecewise-factorial relations.
 static bool factorialHull(const arb_t in, arb_t out) {
     arb_t lo, hi;
     arb_init(lo);
     arb_init(hi);
-    arb_floor(lo, in, kPrec);
-    arb_ceil(hi, in, kPrec);
+    arb_floor(lo, in, gEvalPrec);
+    arb_ceil(hi, in, gEvalPrec);
     fmpz_t p, q, span;
     fmpz_init(p);
     fmpz_init(q);
@@ -456,7 +676,7 @@ static bool factorialHull(const arb_t in, arb_t out) {
             arb_set_fmpz(bl, v);
             fmpz_fac_ui(v, fmpz_get_ui(b));
             arb_set_fmpz(bh, v);
-            arb_union(out, bl, bh, kPrec);
+            arb_union(out, bl, bh, gEvalPrec);
             arb_clear(bl);
             arb_clear(bh);
             fmpz_clear(a);
@@ -493,6 +713,8 @@ Eval evalArith(const Expr &e, const Box &box) {
         if (gSlotGeneration[s] == gGeneration)
             return gSlotValues[s];
     }
+    if (gEvalDepth > kMaxExpressionDepth)
+        return makePartial();
     Eval value;
     {
         EvalDepthGuard guard;
@@ -515,12 +737,12 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
     }
     case NodeKind::Pi: {
         Eval out;
-        arb_const_pi(out.v, kPrec);
+        arb_const_pi(out.v, gEvalPrec);
         return out;
     }
     case NodeKind::E: {
         Eval out;
-        arb_const_e(out.v, kPrec);
+        arb_const_e(out.v, gEvalPrec);
         return out;
     }
     case NodeKind::Var: {
@@ -537,7 +759,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             Eval x, y;
             setInterval(x, box.x0, box.x1);
             setInterval(y, box.y0, box.y1);
-            arb_hypot(out.v, x.v, y.v, kPrec);
+            arb_hypot(out.v, x.v, y.v, gEvalPrec);
             return out;
         }
         // theta = atan2(y, x). Be conservative around the origin and the
@@ -568,26 +790,26 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             // wide interval around the branch cut; the angle is exactly
             // +/-pi/2 there, which matters for theta=constant pixel tests.
             if (box.y0 > 0.0 && box.y1 > 0.0) {
-                arb_const_pi(out.v, kPrec);
+                arb_const_pi(out.v, gEvalPrec);
                 arb_t two;
                 arb_init(two);
                 arb_set_d(two, 2.0);
-                arb_div(out.v, out.v, two, kPrec);
+                arb_div(out.v, out.v, two, gEvalPrec);
                 arb_clear(two);
                 return out;
             }
             if (box.y0 < 0.0 && box.y1 < 0.0) {
-                arb_const_pi(out.v, kPrec);
+                arb_const_pi(out.v, gEvalPrec);
                 arb_t two;
                 arb_init(two);
                 arb_set_d(two, 2.0);
-                arb_div(out.v, out.v, two, kPrec);
+                arb_div(out.v, out.v, two, gEvalPrec);
                 arb_clear(two);
                 arb_neg(out.v, out.v);
                 return out;
             }
         }
-        arb_atan2(out.v, y.v, x.v, kPrec);
+        arb_atan2(out.v, y.v, x.v, gEvalPrec);
         if (!arb_is_finite(out.v))
             out.dom = Domain::Partial;
         return out;
@@ -608,18 +830,18 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         Eval out;
         out.dom = combineDomain(a.dom, b.dom);
         if (e.kind == NodeKind::Add) {
-            arb_add(out.v, a.v, b.v, kPrec);
+            arb_add(out.v, a.v, b.v, gEvalPrec);
         } else if (e.kind == NodeKind::Sub) {
-            arb_sub(out.v, a.v, b.v, kPrec);
+            arb_sub(out.v, a.v, b.v, gEvalPrec);
         } else if (e.kind == NodeKind::Mul) {
-            arb_mul(out.v, a.v, b.v, kPrec);
+            arb_mul(out.v, a.v, b.v, gEvalPrec);
         } else {
             if (arb_contains_zero(b.v)) {
                 if (arb_is_zero(b.v))
                     return makeEmpty();
                 return makePartial();
             }
-            arb_div(out.v, a.v, b.v, kPrec);
+            arb_div(out.v, a.v, b.v, gEvalPrec);
         }
         if (!arb_is_finite(out.v))
             out.dom = Domain::Partial;
@@ -656,7 +878,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
     case NodeKind::Exp: {
         Eval a = evalArith(*e.args[0], box);
         if (a.dom == Domain::Empty) return makeEmpty();
-        Eval out; out.dom = a.dom; arb_exp(out.v, a.v, kPrec); return out;
+        Eval out; out.dom = a.dom; arb_exp(out.v, a.v, gEvalPrec); return out;
     }
     case NodeKind::Sin:
     case NodeKind::Cos:
@@ -669,12 +891,12 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         Eval out;
         out.dom = a.dom;
         switch (e.kind) {
-        case NodeKind::Sin: arb_sin(out.v, a.v, kPrec); break;
-        case NodeKind::Cos: arb_cos(out.v, a.v, kPrec); break;
-        case NodeKind::Tan: arb_tan(out.v, a.v, kPrec); break;
-        case NodeKind::Cot: arb_cot(out.v, a.v, kPrec); break;
-        case NodeKind::Sec: arb_sec(out.v, a.v, kPrec); break;
-        case NodeKind::Csc: arb_csc(out.v, a.v, kPrec); break;
+        case NodeKind::Sin: arb_sin(out.v, a.v, gEvalPrec); break;
+        case NodeKind::Cos: arb_cos(out.v, a.v, gEvalPrec); break;
+        case NodeKind::Tan: arb_tan(out.v, a.v, gEvalPrec); break;
+        case NodeKind::Cot: arb_cot(out.v, a.v, gEvalPrec); break;
+        case NodeKind::Sec: arb_sec(out.v, a.v, gEvalPrec); break;
+        case NodeKind::Csc: arb_csc(out.v, a.v, gEvalPrec); break;
         default: break;
         }
         if (!arb_is_finite(out.v)) {
@@ -697,14 +919,14 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         arb_init(as);
         arb_init(ac);
         arb_init(den);
-        arb_sin(s, a.v, kPrec);
-        arb_cos(c, a.v, kPrec);
+        arb_sin(s, a.v, gEvalPrec);
+        arb_cos(c, a.v, gEvalPrec);
         arb_abs(as, s);
         arb_abs(ac, c);
         if (e.kind == NodeKind::SinQ || e.kind == NodeKind::CosQ)
-            arb_max(den, as, ac, kPrec);
+            arb_max(den, as, ac, gEvalPrec);
         else
-            arb_add(den, as, ac, kPrec);
+            arb_add(den, as, ac, gEvalPrec);
         if (arb_contains_zero(den)) {
             arb_clear(s); arb_clear(c); arb_clear(as);
             arb_clear(ac); arb_clear(den);
@@ -714,7 +936,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         out.dom = a.dom;
         arb_div(out.v,
                 (e.kind == NodeKind::SinQ || e.kind == NodeKind::SinD) ? s : c,
-                den, kPrec);
+                den, gEvalPrec);
         const bool ok = arb_is_finite(out.v);
         arb_clear(s); arb_clear(c); arb_clear(as); arb_clear(ac); arb_clear(den);
         if (!ok) {
@@ -725,7 +947,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
     case NodeKind::Atan: {
         Eval a = evalArith(*e.args[0], box);
         if (a.dom == Domain::Empty) return makeEmpty();
-        Eval out; out.dom = a.dom; arb_atan(out.v, a.v, kPrec); return out;
+        Eval out; out.dom = a.dom; arb_atan(out.v, a.v, gEvalPrec); return out;
     }
     case NodeKind::Atan2: {
         Eval y = evalArith(*e.args[0], box);
@@ -742,7 +964,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         if (arb_contains_nonpositive(x.v) && arb_contains_zero(y.v))
             return makePartial();
         Eval out;
-        arb_atan2(out.v, y.v, x.v, kPrec);
+        arb_atan2(out.v, y.v, x.v, gEvalPrec);
         if (!arb_is_finite(out.v))
             out.dom = Domain::Partial;
         return out;
@@ -752,10 +974,10 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         Eval a = evalArith(*e.args[0], box);
         if (a.dom == Domain::Empty) return makeEmpty();
         Eval out; out.dom = a.dom;
-        if (e.kind == NodeKind::Sinh) arb_sinh(out.v, a.v, kPrec);
-        else if (e.kind == NodeKind::Cosh) arb_cosh(out.v, a.v, kPrec);
-        else if (e.kind == NodeKind::Tanh) arb_tanh(out.v, a.v, kPrec);
-        else arb_asinh(out.v, a.v, kPrec);
+        if (e.kind == NodeKind::Sinh) arb_sinh(out.v, a.v, gEvalPrec);
+        else if (e.kind == NodeKind::Cosh) arb_cosh(out.v, a.v, gEvalPrec);
+        else if (e.kind == NodeKind::Tanh) arb_tanh(out.v, a.v, gEvalPrec);
+        else arb_asinh(out.v, a.v, gEvalPrec);
         return out;
     }
     case NodeKind::Floor: case NodeKind::Ceil: case NodeKind::Round:
@@ -764,25 +986,25 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         if (a.dom == Domain::Empty) return makeEmpty();
         Eval out; out.dom = a.dom;
         if (e.kind == NodeKind::Floor) {
-            arb_floor(out.v, a.v, kPrec);
+            arb_floor(out.v, a.v, gEvalPrec);
         } else if (e.kind == NodeKind::Ceil) {
-            arb_ceil(out.v, a.v, kPrec);
+            arb_ceil(out.v, a.v, gEvalPrec);
         } else if (e.kind == NodeKind::Round) {
             arb_t half;
             arb_init(half);
             arb_set_d(half, 0.5);
-            arb_add(out.v, a.v, half, kPrec);
-            arb_floor(out.v, out.v, kPrec);
+            arb_add(out.v, a.v, half, gEvalPrec);
+            arb_floor(out.v, out.v, gEvalPrec);
             arb_clear(half);
         } else if (e.kind == NodeKind::RoundDown) {
             arb_t half;
             arb_init(half);
             arb_set_d(half, 0.5);
-            arb_sub(out.v, a.v, half, kPrec);
-            arb_ceil(out.v, out.v, kPrec);
+            arb_sub(out.v, a.v, half, gEvalPrec);
+            arb_ceil(out.v, out.v, gEvalPrec);
             arb_clear(half);
         } else {
-            arb_trunc(out.v, a.v, kPrec);
+            arb_trunc(out.v, a.v, gEvalPrec);
         }
         return out;
     }
@@ -816,9 +1038,9 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
                 partial = true;
             out.dom = combineDomain(out.dom, a.dom);
             if (e.kind == NodeKind::Min)
-                arb_min(out.v, out.v, a.v, kPrec);
+                arb_min(out.v, out.v, a.v, gEvalPrec);
             else
-                arb_max(out.v, out.v, a.v, kPrec);
+                arb_max(out.v, out.v, a.v, gEvalPrec);
         }
         if (partial)
             return makePartial();
@@ -867,7 +1089,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             arb_init(hi);
             arb_zero(lo);
             arb_set(hi, absb);
-            arb_union(out.v, lo, hi, kPrec);
+            arb_union(out.v, lo, hi, gEvalPrec);
             arb_clear(lo);
             arb_clear(hi);
             arb_clear(absb);
@@ -875,10 +1097,10 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         }
         arb_t q;
         arb_init(q);
-        arb_div(q, a.v, absb, kPrec);
-        arb_floor(q, q, kPrec);
-        arb_mul(q, q, absb, kPrec);
-        arb_sub(out.v, a.v, q, kPrec);
+        arb_div(q, a.v, absb, gEvalPrec);
+        arb_floor(q, q, gEvalPrec);
+        arb_mul(q, q, absb, gEvalPrec);
+        arb_sub(out.v, a.v, q, gEvalPrec);
         arb_clear(q);
         // A remainder is always in [0, |b|).  When the quotient is huge
         // (mod(n!, 10^-|1.25x|)) the subtraction above cancels almost
@@ -887,8 +1109,8 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         arb_t range;
         arb_init(range);
         arb_zero(range);
-        arb_union(range, range, absb, kPrec);
-        arb_intersection(out.v, out.v, range, kPrec);
+        arb_union(range, range, absb, gEvalPrec);
+        arb_intersection(out.v, out.v, range, gEvalPrec);
         arb_clear(range);
         arb_clear(absb);
         return out;
@@ -904,7 +1126,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             return makePartial();
         Eval out;
         out.dom = a.dom;
-        arb_sinc(out.v, a.v, kPrec);
+        arb_sinc(out.v, a.v, gEvalPrec);
         if (!arb_is_finite(out.v))
             out.dom = Domain::Partial;
         return out;
@@ -933,11 +1155,11 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         if (arb_is_int(a.v) && arb_get_unique_fmpz(z, a.v)) {
             const slong zi = fmpz_get_si(z);
             if (zi >= 1 && zi <= 1000)
-                arb_fac_ui(out.v, static_cast<ulong>(zi - 1), kPrec);
+                arb_fac_ui(out.v, static_cast<ulong>(zi - 1), gEvalPrec);
             else
-                arb_gamma(out.v, a.v, kPrec);
-        } else if (!factorialHull(a.v, out.v)) {
-            arb_gamma(out.v, a.v, kPrec);
+                arb_gamma(out.v, a.v, gEvalPrec);
+        } else if (!(isIntegerValued(*e.args[0]) && factorialHull(a.v, out.v))) {
+            arb_gamma(out.v, a.v, gEvalPrec);
         }
         fmpz_clear(z);
         if (!arb_is_finite(out.v))
@@ -957,7 +1179,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         Eval out;
         out.dom = (a.dom == Domain::Full && b.dom == Domain::Full)
                     ? Domain::Full : Domain::Partial;
-        arb_union(out.v, a.v, b.v, kPrec);
+        arb_union(out.v, a.v, b.v, gEvalPrec);
         return out;
     }
     case NodeKind::Param:
@@ -986,10 +1208,10 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             arb_t lo, hi;
             arb_init(lo);
             arb_init(hi);
-            arb_min(lo, out.v, a.v, kPrec);
-            arb_max(hi, out.v, a.v, kPrec);
+            arb_min(lo, out.v, a.v, gEvalPrec);
+            arb_max(hi, out.v, a.v, gEvalPrec);
             arb_set(out.v, lo);
-            arb_union(out.v, out.v, hi, kPrec);
+            arb_union(out.v, out.v, hi, gEvalPrec);
             arb_clear(lo);
             arb_clear(hi);
         }
@@ -1005,7 +1227,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         if (!arb_is_positive(a.v)) return makePartial();
         Eval out;
         out.dom = a.dom;
-        arb_log_base_ui(out.v, a.v, 2, kPrec);
+        arb_log_base_ui(out.v, a.v, 2, gEvalPrec);
         return out;
     }
     case NodeKind::Root: {
@@ -1032,7 +1254,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             if (!arb_is_nonnegative(val.v)) return makePartial();
             Eval out;
             out.dom = val.dom;
-            arb_sqrt(out.v, val.v, kPrec);
+            arb_sqrt(out.v, val.v, gEvalPrec);
             return out;
         }
         const bool odd = (nn % 2) != 0;
@@ -1056,12 +1278,14 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             arb_clear(rad);
             return makePartial();
         }
-        Eval base, exponent;
-        arb_set(base.v, rad);
-        arb_set_d(exponent.v, 1.0 / double(nn));
+        // Use the rigorous k-th root rather than raising to the double
+        // approximation of 1/nn, which is not the exact exponent and can
+        // exclude the true root.
         Eval out;
         out.dom = val.dom;
-        arb_pow(out.v, base.v, exponent.v, kPrec);
+        arb_root_ui(out.v, rad, static_cast<ulong>(nn), gEvalPrec);
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
         if (neg)
             arb_neg(out.v, out.v);
         arb_clear(rad);
@@ -1105,7 +1329,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
                     res = &lcmv;
                 }
                 Eval out;
-                arb_set_fmpq(out.v, *res, kPrec);
+                arb_set_fmpq(out.v, *res, gEvalPrec);
                 fmpq_clear(q0);
                 fmpq_clear(q1);
                 fmpq_clear(g);
@@ -1147,7 +1371,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
                             arb_init(top);
                             arb_set_d(out.v, 0.0);
                             arb_set_d(top, maxG);
-                            arb_union(out.v, out.v, top, kPrec);
+                            arb_union(out.v, out.v, top, gEvalPrec);
                             arb_clear(top);
                             return out;
                         }
@@ -1178,7 +1402,7 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
                     arb_init(top);
                     arb_set_d(out.v, 0.0);
                     arb_set_d(top, upper);
-                    arb_union(out.v, out.v, top, kPrec);
+                    arb_union(out.v, out.v, top, gEvalPrec);
                     arb_clear(top);
                     return out;
                 }
@@ -1312,7 +1536,7 @@ double maxPossibleRealGcd(double aLo, double aHi, long long k,
         const double puD = std::floor(aHi * double(q));
         if (!std::isfinite(plD) || !std::isfinite(puD) ||
             std::fabs(plD) > 1e15 || std::fabs(puD) > 1e15)
-            break;
+            return true; // range too large to enumerate: stay conservative
         const long long pL = static_cast<long long>(plD);
         const long long pU = static_cast<long long>(puD);
         if (pL > pU)
@@ -1361,7 +1585,7 @@ bool existsRealGcdInInterval(double aLo, double aHi, long long k,
         const double puD = std::floor(aHi * double(q));
         if (!std::isfinite(plD) || !std::isfinite(puD) ||
             std::fabs(plD) > 1e15 || std::fabs(puD) > 1e15)
-            break;
+            return true; // range too large to enumerate: stay conservative
         const long long pL = static_cast<long long>(plD);
         const long long pU = static_cast<long long>(puD);
         if (pL > pU)
@@ -1455,6 +1679,15 @@ bool compareRealGcd(const Expr &e, const Box &box, Tri &result) {
         return false;
     const std::vector<long long> divs = divisorsOf(k);
     const double maxG = maxPossibleRealGcd(aLo, aHi, k, divs);
+    // maxPossibleRealGcd stops at a denominator cap.  For a larger
+    // denominator q the value d/q is at most k/q <= k/(qmax+1), so the true
+    // supremum is bounded by the larger of the two.  Without this tail the
+    // inequality tests below could claim a value is below a threshold that a
+    // larger denominator still reaches.
+    const long long qcap = std::min<long long>(
+        2000, static_cast<long long>(std::ceil(1.0 / std::max(aHi - aLo, 1e-12))) + 2);
+    const double tailBound = double(k) / double(qcap + 1);
+    const double supG = std::max(maxG, tailBound);
     if (op == NodeKind::Eq || op == NodeKind::Ne) {
         const bool exists = bLo <= maxG &&
             existsRealGcdInInterval(aLo, aHi, k, divs, bLo, bHi);
@@ -1468,19 +1701,19 @@ bool compareRealGcd(const Expr &e, const Box &box, Tri &result) {
     switch (op) {
     case NodeKind::Lt:
         if (bHi <= 0.0) { result = Tri::False; return true; }
-        if (maxG < bLo) { result = Tri::True; return true; }
+        if (supG < bLo) { result = Tri::True; return true; }
         break;
     case NodeKind::Le:
         if (bHi < 0.0) { result = Tri::False; return true; }
-        if (maxG <= bLo) { result = Tri::True; return true; }
+        if (supG <= bLo) { result = Tri::True; return true; }
         break;
     case NodeKind::Gt:
         if (bHi <= 0.0) { result = Tri::True; return true; }
-        if (maxG <= bLo) { result = Tri::False; return true; }
+        if (supG <= bLo) { result = Tri::False; return true; }
         break;
     case NodeKind::Ge:
         if (bHi <= 0.0) { result = Tri::True; return true; }
-        if (maxG < bLo) { result = Tri::False; return true; }
+        if (supG < bLo) { result = Tri::False; return true; }
         break;
     default:
         break;
@@ -1537,7 +1770,13 @@ Tri evalBool(const Expr &e, const Box &box) {
         // interval estimates.  Arb's interval comparison cannot prove
         // sin(x) <= sin(x) from a single non-degenerate ball, which used to
         // leave identities such as x^2=x^2 entirely unresolved.
-        if (structurallyEqual(*e.args[0], *e.args[1])) {
+        Tri special = Tri::Unknown;
+        Eval a = evalArith(*e.args[0], box);
+        Eval b = evalArith(*e.args[1], box);
+        // Identical operand trees denote the same value, but only where both
+        // sides are defined on the whole box: 1/x = 1/x is not true at x = 0.
+        if (a.dom == Domain::Full && b.dom == Domain::Full &&
+            structurallyEqual(*e.args[0], *e.args[1])) {
             switch (e.kind) {
             case NodeKind::Eq:
             case NodeKind::Le:
@@ -1551,23 +1790,25 @@ Tri evalBool(const Expr &e, const Box &box) {
                 break;
             }
         }
-        Tri special = Tri::Unknown;
         if (compareRealGcd(e, box, special))
             return special;
-        Eval a = evalArith(*e.args[0], box);
-        Eval b = evalArith(*e.args[1], box);
         if (a.dom == Domain::Empty || b.dom == Domain::Empty)
             return Tri::False;
         if (a.dom == Domain::Partial || b.dom == Domain::Partial)
             return Tri::Unknown;
         switch (e.kind) {
         case NodeKind::Eq:
-            if (arb_eq(a.v, b.v)) return Tri::True;
             if (arb_ne(a.v, b.v)) return Tri::False;
+            // Two identical balls are an over-approximation, not a shared
+            // value: different functions can produce the same ball.  Only
+            // two exact points that agree prove equality.
+            if (arb_is_exact(a.v) && arb_is_exact(b.v) && arb_eq(a.v, b.v))
+                return Tri::True;
             return Tri::Unknown;
         case NodeKind::Ne:
             if (arb_ne(a.v, b.v)) return Tri::True;
-            if (arb_eq(a.v, b.v)) return Tri::False;
+            if (arb_is_exact(a.v) && arb_is_exact(b.v) && arb_eq(a.v, b.v))
+                return Tri::False;
             return Tri::Unknown;
         case NodeKind::Lt:
             if (arb_lt(a.v, b.v)) return Tri::True;
@@ -1671,9 +1912,9 @@ bool exprContinuousOnBox(const Expr &e, const Box &box) {
             return false;
         Eval c;
         if (e.kind == NodeKind::Tan || e.kind == NodeKind::Sec)
-            arb_cos(c.v, arg.v, kPrec);
+            arb_cos(c.v, arg.v, gEvalPrec);
         else
-            arb_sin(c.v, arg.v, kPrec);
+            arb_sin(c.v, arg.v, gEvalPrec);
         return !arb_contains_zero(c.v);
     }
     case NodeKind::Floor:
@@ -1729,8 +1970,38 @@ bool exprContinuousOnBox(const Expr &e, const Box &box) {
         if (e.args.size() != 2)
             return false;
         double n = 0.0;
-        if (isIntegerNumber(*e.args[1], &n))
-            return exprContinuousOnBox(*e.args[0], box);
+        if (isIntegerNumber(*e.args[1], &n)) {
+            if (!exprContinuousOnBox(*e.args[0], box))
+                return false;
+            if (n < 0) {
+                Eval base = evalArith(*e.args[0], box);
+                return base.dom == Domain::Full && !arb_contains_zero(base.v);
+            }
+            return true;
+        }
+        // A constant rational exponent with an odd denominator is the real
+        // odd root, continuous across the whole real line (and unbounded at
+        // zero for a negative exponent).
+        {
+            fmpq_t qexp;
+            fmpq_init(qexp);
+            const bool oddRoot =
+                exactRationalValue(*e.args[1], qexp) &&
+                fmpz_is_odd(fmpq_denref(qexp));
+            const bool negativePower =
+                oddRoot && fmpz_sgn(fmpq_numref(qexp)) < 0;
+            fmpq_clear(qexp);
+            if (oddRoot) {
+                if (!exprContinuousOnBox(*e.args[0], box))
+                    return false;
+                if (negativePower) {
+                    Eval base = evalArith(*e.args[0], box);
+                    return base.dom == Domain::Full &&
+                           !arb_contains_zero(base.v);
+                }
+                return true;
+            }
+        }
         // A real power with a variable exponent is continuous wherever the
         // base is strictly positive (for example x^x on x > 0).
         if (!exprContinuousOnBox(*e.args[0], box) ||
@@ -1766,7 +2037,6 @@ bool exprContinuousOnBox(const Expr &e, const Box &box) {
     case NodeKind::Param:
     case NodeKind::Gcd:
     case NodeKind::Lcm:
-    case NodeKind::Root:
     case NodeKind::Eq:
     case NodeKind::Ne:
     case NodeKind::Lt:
@@ -1779,6 +2049,22 @@ bool exprContinuousOnBox(const Expr &e, const Box &box) {
     case NodeKind::True:
     case NodeKind::False:
         return false;
+    case NodeKind::Root: {
+        if (e.args.size() != 2 ||
+            !exprContinuousOnBox(*e.args[0], box) ||
+            !exprContinuousOnBox(*e.args[1], box))
+            return false;
+        double idx = 0.0;
+        if (!isIntegerNumber(*e.args[0], &idx) || idx == 0.0)
+            return false;
+        const bool odd = std::fabs(std::fmod(idx, 2.0)) == 1.0;
+        Eval val = evalArith(*e.args[1], box);
+        if (val.dom != Domain::Full)
+            return false;
+        if (odd)
+            return idx > 0.0 || !arb_contains_zero(val.v);
+        return arb_is_positive(val.v);
+    }
     default:
         for (const auto &a : e.args)
             if (a && !exprContinuousOnBox(*a, box))

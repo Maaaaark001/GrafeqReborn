@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_model.h"
+#include "gq_c.h"
 
 #include <functional>
 
@@ -51,6 +52,11 @@ struct RenderSettings {
     // verdict.  The export engine is separate from the preview engine on
     // purpose: the preview trades exactness for latency, the export does not.
     int antialias = 2;
+    // Optional cancellation polled during a render (gq_render_ex_cancel).
+    // The GUI export worker sets this so closing the window stops the render
+    // instead of writing a half-finished PNG.
+    GqCancelCallback cancelled = nullptr;
+    void *cancelUser = nullptr;
 };
 
 // What an export actually achieved.  An exported PNG is only as trustworthy

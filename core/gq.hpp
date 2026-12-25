@@ -13,6 +13,17 @@ namespace gq {
 
 constexpr slong kPrec = 80;
 
+// Working precision of the interval evaluator, in bits.  Thread-local: a
+// render worker may retry an undecided pixel box at a higher precision
+// without disturbing any other thread.  The default is kPrec.
+void setEvalPrecision(slong bits);
+slong evalPrecision();
+
+// Hard ceiling on expression nesting, shared by the parser and the evaluator
+// so a pathological input fails with a message instead of overflowing the
+// stack.  Both walks are recursive and every level costs a few stack frames.
+constexpr int kMaxExpressionDepth = 200;
+
 enum class Domain { Empty, Partial, Full };
 
 // A ball/interval together with whether the expression is defined on the
@@ -76,7 +87,11 @@ enum class BindingMode { Compat, Normal };
 void setBindingMode(BindingMode mode);
 BindingMode getBindingMode();
 
-bool parseRelation(const std::string &source, Relation &out, ParseError &err);
+/* The binding mode is snapshotted when parsing starts, so a concurrent
+   setBindingMode() cannot change the reading of a half-parsed expression.
+   The default is the process-wide mode from setBindingMode(). */
+bool parseRelation(const std::string &source, Relation &out, ParseError &err,
+                   BindingMode mode = getBindingMode());
 
 struct Box {
     double x0 = 0.0, x1 = 0.0;
@@ -102,6 +117,10 @@ struct RenderOptions {
     int width = 640;
     int height = 640;
     int timeout_ms = 4000;
+    // Optional absolute deadline shared by every part of a split render.
+    // When non-zero it takes precedence over timeout_ms so all quadrants stop
+    // at the same instant and at the same depth.
+    std::chrono::steady_clock::time_point deadline{};
     int max_depth = 16;
     // Compatibility colour model: a pixel that merely *contains* a solution (a
     // curve point, proven by centre sampling or the intermediate value

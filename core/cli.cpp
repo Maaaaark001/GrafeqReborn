@@ -3,6 +3,7 @@
 #include "gq_c.h"
 #include "gpu_preview.h"
 #include "png_writer.h"
+#include "utf8_io.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +47,7 @@ int printProgress(const unsigned char *, int width, int height,
 
 } // namespace
 
-int main(int argc, char **argv) {
+int runCli(int argc, char **argv) {
     // Unpack the embedded FLINT runtime before the first delay-loaded call.
     payload::prepare();
     if (argc >= 2 && std::string(argv[1]) == "gpu-info") {
@@ -96,6 +97,7 @@ int main(int argc, char **argv) {
         }
         ProgressPrint ctx;
         GqStats stats{};
+    stats.struct_size = int(sizeof(stats));
         if (!gq_render_progressive(source, xmin, xmax, ymin, ymax, width, height,
                                    -1, target, printProgress, &ctx,
                                    nullptr, 0, errBuf, int(sizeof(errBuf)),
@@ -207,6 +209,7 @@ int main(int argc, char **argv) {
         }
         std::vector<unsigned char> rgba(size_t(width) * size_t(height) * 4, 0);
         GqStats stats{};
+    stats.struct_size = int(sizeof(stats));
         if (!gq_render_ex(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
                           depth, aa, rgba.data(), int(rgba.size()),
                           errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)),
@@ -231,7 +234,7 @@ int main(int argc, char **argv) {
             std::vector<unsigned char> alpha(size_t(width) * size_t(height));
             for (size_t i = 0, p = 0; i < rgba.size(); i += 4, ++p)
                 alpha[p] = rgba[i + 3];
-            FILE *f = std::fopen(alphaRaw.c_str(), "wb");
+            FILE *f = gq_fopen_utf8(alphaRaw.c_str(), "wb");
             if (!f) {
                 std::cerr << "could not open alpha dump\n";
                 return 1;
@@ -271,6 +274,7 @@ int main(int argc, char **argv) {
         }
         std::vector<unsigned char> mask(size_t(width) * size_t(height) * 4, 0);
         GqStats stats{};
+    stats.struct_size = int(sizeof(stats));
         if (!gq_render(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
                        mask.data(), int(mask.size()),
                        errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)), &stats)) {
@@ -300,4 +304,22 @@ int main(int argc, char **argv) {
                   << " ms=" << stats.time_ms << "\n";
         return 0;
     }
+    return 1;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<std::size_t>(argc));
+    for (int i = 0; i < argc; ++i)
+        args.push_back(gq_wide_to_utf8(argv[i]));
+    std::vector<char *> ptrs;
+    ptrs.reserve(args.size() + 1);
+    for (auto &a : args)
+        ptrs.push_back(a.data());
+    ptrs.push_back(nullptr);
+    return runCli(argc, ptrs.data());
+}
+#else
+int main(int argc, char **argv) { return runCli(argc, argv); }
+#endif

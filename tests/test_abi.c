@@ -1,0 +1,66 @@
+#include "gq_c.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int checks = 0;
+static int passed = 0;
+
+static void check(int cond, const char *name) {
+    ++checks;
+    if (cond) {
+        ++passed;
+        printf("ok    %s\n", name);
+    } else {
+        printf("FAIL  %s\n", name);
+    }
+}
+
+int main(void) {
+    check(gq_abi_version() == GQ_ABI_VERSION, "abi version matches header");
+
+    unsigned char buf[4 * 4 * 4];
+    char err[256] = {0};
+    char type[64] = {0};
+    GqStats stats;
+    memset(&stats, 0, sizeof stats);
+    stats.struct_size = (int)sizeof stats;
+
+    /* A buffer that cannot hold width*height*4 must be rejected cleanly. */
+    int ok = gq_render("y=x", -1, 1, -1, 1, 4, 4, 1000, buf, 16,
+                       err, (int)sizeof err, type, (int)sizeof type, &stats);
+    check(!ok, "undersized buffer rejected");
+    check(err[0] != 0, "error text filled in");
+
+    /* struct_size == 0 means "current size". */
+    GqStats s2;
+    memset(&s2, 0, sizeof s2);
+    ok = gq_render("y=x", -1, 1, -1, 1, 4, 4, 1000, buf, (int)sizeof buf,
+                   err, (int)sizeof err, type, (int)sizeof type, &s2);
+    check(ok, "zero struct_size accepted");
+    check(s2.struct_size == (int)sizeof(GqStats), "struct_size reported");
+    check(s2.complete != 0, "tiny render completes");
+
+    /* An older caller with a smaller struct must still be served. */
+    struct { int struct_size; int pixels_true; } small;
+    small.struct_size = (int)sizeof small;
+    small.pixels_true = -1;
+    ok = gq_render("y=x", -1, 1, -1, 1, 4, 4, 1000, buf, (int)sizeof buf,
+                   err, (int)sizeof err, type, (int)sizeof type,
+                   (GqStats *)&small);
+    check(ok && small.pixels_true >= 0, "prefix struct accepted");
+
+    /* Binding mode round-trips. */
+    gq_set_binding_mode(1);
+    check(gq_get_binding_mode() == 1, "binding mode set to normal");
+    gq_set_binding_mode(0);
+    check(gq_get_binding_mode() == 0, "binding mode back to compat");
+
+    /* Null relation fails without touching the output. */
+    ok = gq_render(NULL, -1, 1, -1, 1, 4, 4, 1000, buf, (int)sizeof buf,
+                   err, (int)sizeof err, type, (int)sizeof type, &stats);
+    check(!ok, "null relation rejected");
+
+    printf("%d/%d abi checks passed\n", passed, checks);
+    return passed == checks ? 0 : 1;
+}

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from PIL import Image
+from pngread import rgb_rows
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "release", "GrafeqReborn.exe")
@@ -16,7 +16,7 @@ BLUE = (0, 85, 204)
 
 
 def render(relation: str, rmin: float, rmax: float,
-           theta_min: float, theta_max: float, color: str = "#0055cc") -> Image.Image:
+           theta_min: float, theta_max: float, color: str = "#0055cc"):
     doc = {
         "format": "gqjson",
         "version": 1,
@@ -36,11 +36,15 @@ def render(relation: str, rmin: float, rmax: float,
             json.dump(doc, f)
         subprocess.run([EXE, "--open", src, "--export", out,
                         "--width", "240", "--height", "240"], check=True)
-        return Image.open(out).convert("RGB")
+        return rgb_rows(out)
 
 
-def is_color(img: Image.Image, x: int, y: int, color: tuple[int, int, int]) -> bool:
-    return img.getpixel((x, y)) == color
+def is_color(img, x: int, y: int, color: tuple[int, int, int]) -> bool:
+    width, height, rows = img
+    if x < 0 or y < 0 or x >= width or y >= height:
+        return False
+    row = rows[y]
+    return (row[x * 3], row[x * 3 + 1], row[x * 3 + 2]) == color
 
 
 def main() -> int:

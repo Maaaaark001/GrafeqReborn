@@ -391,6 +391,33 @@ struct Dib {
     HDC screen = nullptr;
 };
 
+// Off-screen DIB that needs no screen DC: CreateCompatibleDC(nullptr) and
+// CreateDIBSection(nullptr, ...) both work without an interactive display,
+// which is what makes export usable from a headless or disconnected session.
+bool createOffscreenDib(int w, int h, Dib &d) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    d.dc = CreateCompatibleDC(nullptr);
+    if (!d.dc)
+        return false;
+    d.bitmap = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &d.bits, nullptr, 0);
+    if (!d.bitmap || !d.bits) {
+        if (d.bitmap) DeleteObject(d.bitmap);
+        DeleteDC(d.dc);
+        d = Dib{};
+        return false;
+    }
+    d.old = SelectObject(d.dc, d.bitmap);
+    d.width = w;
+    d.height = h;
+    return true;
+}
+
 bool createDib(HDC screen, int w, int h, Dib &d) {
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -435,87 +462,80 @@ void compositeLayers(Dib &d, const GraphDoc &doc, const std::vector<Layer> &laye
     auto *bits = static_cast<unsigned char *>(d.bits);
     const bool clipPolar = doc.polar;
     const PolarProjection proj = computeProjection(doc, d.width, d.height);
-    const int count = d.width * d.height;
-    std::vector<unsigned int> cover(std::size_t(count), 0);
-    std::vector<unsigned int> sumR(std::size_t(count), 0);
-    std::vector<unsigned int> sumG(std::size_t(count), 0);
-    std::vector<unsigned int> sumB(std::size_t(count), 0);
+    struct VisLayer {
+        const Layer *layer;
+        unsigned char r, g, b;
+    };
+    std::vector<VisLayer> visible;
+    visible.reserve(layers.size());
     for (const Layer &layer : layers) {
         if (!layer.visible || layer.width != d.width || layer.height != d.height)
             continue;
-        const unsigned char sr = GetRValue(layer.color);
-        const unsigned char sg = GetGValue(layer.color);
-        const unsigned char sb = GetBValue(layer.color);
-        for (int y = 0; y < d.height; ++y) {
-            const unsigned char *row =
-                layer.rgba.data() + std::size_t(y) * std::size_t(d.width) * 4;
-            for (int x = 0; x < d.width; ++x) {
-                if (clipPolar) {
-                    const double wx = proj.xmin + (double(x) + 0.5) /
-                        double(d.width) * (proj.xmax - proj.xmin);
-                    const double wy = proj.ymax - (double(y) + 0.5) /
-                        double(d.height) * (proj.ymax - proj.ymin);
-                    if (!polarPointAllowed(doc, wx, wy))
-                        continue;
-                }
-                const unsigned char a = row[std::size_t(x) * 4 + 3];
+        visible.push_back({&layer,
+                           static_cast<unsigned char>(GetRValue(layer.color)),
+                           static_cast<unsigned char>(GetGValue(layer.color)),
+                           static_cast<unsigned char>(GetBValue(layer.color))});
+    }
+    // One pass over the frame: per-pixel accumulators live on the stack, so
+    // the old five full-frame int buffers (1.34 GB of scratch at 8192^2) are
+    // gone.  The accumulation order is unchanged, so the result is identical.
+    const bool average = coverageAlpha || doc.blendColors;
+    for (int y = 0; y < d.height; ++y) {
+        for (int x = 0; x < d.width; ++x) {
+            if (clipPolar) {
+                const double wx = proj.xmin + (double(x) + 0.5) /
+                    double(d.width) * (proj.xmax - proj.xmin);
+                const double wy = proj.ymax - (double(y) + 0.5) /
+                    double(d.height) * (proj.ymax - proj.ymin);
+                if (!polarPointAllowed(doc, wx, wy))
+                    continue;
+            }
+            const std::size_t index =
+                std::size_t(y) * std::size_t(d.width) + std::size_t(x);
+            unsigned char *p = bits + index * 4;
+            unsigned int cover = 0, sumR = 0, sumG = 0, sumB = 0;
+            for (const VisLayer &vl : visible) {
+                const unsigned char a = vl.layer->rgba[index * 4 + 3];
                 if (a == 0)
                     continue;
                 if (!coverageAlpha && !doc.uncertain && a != 255)
                     continue;
-                const std::size_t index =
-                    std::size_t(y) * std::size_t(d.width) + std::size_t(x);
-                // The canvas paints both proven and unresolved (uncertain) cells
-                // in the relation colour.  A proven cell gets the full colour;
-                // an unresolved one gets the same colour at partial alpha, so
-                // the grid shows through it and "known" reads differently
-                // from "not yet decided" at a glance.  With the view's
-                // "blend colours" flag (tag 11, set in Sunlight Revealed)
-                // relations are averaged.  Without it (Forest's Edge and most
-                // examples) later relations paint opaquely over earlier ones,
-                // so the ground hides the wave colour underneath instead of
-                // producing a purple overlap.
-                if (coverageAlpha) {
-                    const unsigned int wgt = a;
-                    cover[index] += wgt;
-                    sumR[index] += unsigned(sr) * wgt;
-                    sumG[index] += unsigned(sg) * wgt;
-                    sumB[index] += unsigned(sb) * wgt;
-                } else if (doc.blendColors) {
-                    ++cover[index];
-                    sumR[index] += sr;
-                    sumG[index] += sg;
-                    sumB[index] += sb;
-                } else {
-                    unsigned char *p = bits + index * 4;
-                    if (a == 255) {
-                        p[0] = sb;
-                        p[1] = sg;
-                        p[2] = sr;
-                        p[3] = 255;
-                    } else {
+                if (average) {
+                    if (coverageAlpha) {
                         const unsigned int wgt = a;
-                        const unsigned int inv = 255u - wgt;
-                        p[0] = static_cast<unsigned char>(
-                            (unsigned(sb) * wgt + unsigned(p[0]) * inv + 127u) / 255u);
-                        p[1] = static_cast<unsigned char>(
-                            (unsigned(sg) * wgt + unsigned(p[1]) * inv + 127u) / 255u);
-                        p[2] = static_cast<unsigned char>(
-                            (unsigned(sr) * wgt + unsigned(p[2]) * inv + 127u) / 255u);
-                        p[3] = 255;
+                        cover += wgt;
+                        sumR += unsigned(vl.r) * wgt;
+                        sumG += unsigned(vl.g) * wgt;
+                        sumB += unsigned(vl.b) * wgt;
+                    } else {
+                        ++cover;
+                        sumR += vl.r;
+                        sumG += vl.g;
+                        sumB += vl.b;
                     }
+                } else if (a == 255) {
+                    p[0] = vl.b;
+                    p[1] = vl.g;
+                    p[2] = vl.r;
+                    p[3] = 255;
+                } else {
+                    const unsigned int wgt = a;
+                    const unsigned int inv = 255u - wgt;
+                    p[0] = static_cast<unsigned char>(
+                        (unsigned(vl.b) * wgt + unsigned(p[0]) * inv + 127u) / 255u);
+                    p[1] = static_cast<unsigned char>(
+                        (unsigned(vl.g) * wgt + unsigned(p[1]) * inv + 127u) / 255u);
+                    p[2] = static_cast<unsigned char>(
+                        (unsigned(vl.r) * wgt + unsigned(p[2]) * inv + 127u) / 255u);
+                    p[3] = 255;
                 }
             }
-        }
-    }
-    for (int i = 0; i < count; ++i) {
-        const std::size_t index = std::size_t(i);
-        unsigned char *p = bits + index * 4;
-        if (cover[index]) {
-            p[0] = static_cast<unsigned char>(sumB[index] / cover[index]);
-            p[1] = static_cast<unsigned char>(sumG[index] / cover[index]);
-            p[2] = static_cast<unsigned char>(sumR[index] / cover[index]);
-            p[3] = 255;
+            if (average && cover) {
+                p[0] = static_cast<unsigned char>(sumB / cover);
+                p[1] = static_cast<unsigned char>(sumG / cover);
+                p[2] = static_cast<unsigned char>(sumR / cover);
+                p[3] = 255;
+            }
         }
     }
 }
@@ -848,12 +868,25 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
         char err[512] = {};
         char type[64] = {};
         GqStats stats{};
-        if (!gq_render_ex(rel.expression.c_str(), vxmin, vxmax, vymin, vymax,
-                          width, height, settings.timeoutMs, settings.maxDepth,
-                          settings.antialias,
-                          layer.rgba.data(), int(layer.rgba.size()),
-                          err, int(sizeof(err)), type, int(sizeof(type)), &stats)) {
+        stats.struct_size = int(sizeof(stats));
+        const bool ok = settings.cancelled
+            ? gq_render_ex_cancel(rel.expression.c_str(), vxmin, vxmax, vymin, vymax,
+                                  width, height, settings.timeoutMs, settings.maxDepth,
+                                  settings.antialias, settings.cancelled,
+                                  settings.cancelUser,
+                                  layer.rgba.data(), int(layer.rgba.size()),
+                                  err, int(sizeof(err)), type, int(sizeof(type)), &stats)
+            : gq_render_ex(rel.expression.c_str(), vxmin, vxmax, vymin, vymax,
+                           width, height, settings.timeoutMs, settings.maxDepth,
+                           settings.antialias,
+                           layer.rgba.data(), int(layer.rgba.size()),
+                           err, int(sizeof(err)), type, int(sizeof(type)), &stats);
+        if (!ok) {
             if (error) *error = err;
+            return false;
+        }
+        if (settings.cancelled && stats.stop_reason == GQ_STOP_CANCELLED) {
+            if (error) *error = "Export cancelled";
             return false;
         }
         layers.push_back(std::move(layer));
@@ -879,10 +912,8 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
     totals.stop_text = gq_stop_reason_name(totals.stop_reason);
     if (summary)
         *summary = totals;
-    HDC screen = GetDC(nullptr);
     Dib d;
-    if (!createDib(screen, width, height, d)) {
-        ReleaseDC(nullptr, screen);
+    if (!createOffscreenDib(width, height, d)) {
         if (error) *error = "Could not allocate image buffer";
         return false;
     }
@@ -892,7 +923,6 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
     bgra.resize(std::size_t(width) * std::size_t(height) * 4);
     std::memcpy(bgra.data(), d.bits, bgra.size());
     destroyDib(d);
-    ReleaseDC(nullptr, screen);
     return true;
 }
 

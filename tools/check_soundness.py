@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Soundness and contract checks that the renderer must never regress.
+
+Run with the gqcli executable:  python tools/check_soundness.py build/gqcli.exe
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / 'build' / 'gqcli.exe')
+passed = 0
+total = 0
+
+
+def check(cond, name):
+    global passed, total
+    total += 1
+    if cond:
+        passed += 1
+        print('ok    ' + name)
+    else:
+        print('FAIL  ' + name)
+
+
+def run(args, timeout=120):
+    return subprocess.run([EXE] + args, capture_output=True, text=True, timeout=timeout)
+
+
+def render_aa(relation, rng, size, out_dir, extra=None):
+    alpha = Path(out_dir) / ('a_%d.raw' % total)
+    png = Path(out_dir) / ('p_%d.png' % total)
+    args = ['render-aa', relation, str(png), '--range'] + [str(v) for v in rng] + \
+           ['--size', str(size), str(size), '--timeout', '8000', '--depth', '12',
+            '--aa', '2', '--alpha-raw', str(alpha)]
+    if extra:
+        args += extra
+    r = run(args)
+    data = alpha.read_bytes() if alpha.exists() else b''
+    return r, data
+
+
+def main():
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Antialiased alpha may only count proven sub-samples: with aa=2
+        #    each alpha is k/4 of 255, never the old undecided +128 trick.
+        r, data = render_aa('x^2+y^2=25', (-6, 6, -6, 6), 80, td)
+        allowed = {0, 64, 128, 191, 255}
+        vals = set(data)
+        check(r.returncode == 0 and len(data) == 80 * 80, 'aa alpha raw written')
+        check(vals <= allowed, 'aa alpha is a multiple of 1/4 (%s)' % sorted(vals))
+        check(any(v not in (0, 255) for v in vals), 'aa produces intermediate coverage')
+
+        # 2. A relation false everywhere must paint nothing at all.
+        r, data = render_aa('x^2+y^2 = -1', (-3, 3, -3, 3), 48, td)
+        check(r.returncode == 0 and all(b == 0 for b in data),
+              'unsatisfiable relation paints nothing')
+
+        # 3. A relation true everywhere must fill the frame.
+        r, data = render_aa('x^2+y^2 < 100', (-3, 3, -3, 3), 48, td)
+        check(r.returncode == 0 and all(b == 255 for b in data),
+              'satisfiable relation fills the frame')
+
+        # 4. x! = 1 is false on 1 < x < 2 (Gamma(1.5) = 0.886): the old
+        #    factorial hull reported it as proven true.
+        r, data = render_aa('x! = 1', (1.2, 1.4, -1, 1), 40, td)
+        check(r.returncode == 0 and all(b == 0 for b in data),
+              'x! = 1 has no proven true pixels in 1 < x < 2')
+
+        # 5. Odd roots exist on the negative half-line.
+        r, data = render_aa('y = x^(1/3)', (-2, -1, -2, 0), 48, td)
+        check(r.returncode == 0 and any(b > 0 for b in data),
+              'odd root draws on negative x')
+
+        # 6. The timeout is a wall-clock budget, not a per-part allowance.
+        t0 = time.monotonic()
+        r = run(['render-aa', 'y=sin(1/x)', str(Path(td) / 'slow.png'),
+                 '--range', '-1', '1', '-1', '1', '--size', '400', '400',
+                 '--timeout', '150', '--depth', '16', '--aa', '1'])
+        elapsed = time.monotonic() - t0
+        check(r.returncode == 0 and elapsed < 1.5,
+              'timeout respected (%.2fs for a 0.15s budget)' % elapsed)
+
+        # 7. Non-ASCII export paths work (the old narrow fopen broke them).
+        p = Path(td) / '图形-测试.png'
+        r = run(['render-aa', 'y=x', str(p), '--range', '-1', '1', '-1', '1',
+                 '--size', '32', '32', '--timeout', '2000', '--depth', '8', '--aa', '1'])
+        check(r.returncode == 0 and p.exists() and p.stat().st_size > 0,
+              'non-ASCII export path works')
+
+        # 8. Pathological nesting fails with a message, not a stack overflow.
+        deep = '(' * 5000 + 'x' + ')' * 5000
+        r = run(['parse', deep])
+        check(r.returncode == 1 and 'nesting too deep' in (r.stderr + r.stdout),
+              'deep nesting rejected cleanly')
+
+        # 9. Out-of-range literals are errors, not infinities or zeros.
+        r = run(['parse', 'y=1e999'])
+        check(r.returncode == 1 and 'out of range' in (r.stderr + r.stdout),
+              '1e999 rejected')
+        r = run(['parse', 'y=1e-999'])
+        check(r.returncode == 1, '1e-999 rejected')
+
+    print('%d/%d soundness checks passed' % (passed, total))
+    return 0 if passed == total else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
