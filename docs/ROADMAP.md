@@ -7,7 +7,7 @@ always proven) and then by cost/benefit. Every item names a file:line.
 ## Status after the 2026-12-26 fix round
 
 The items below were fixed and are covered by `ctest` (three native tests plus
-nine end-to-end checks, see README):
+ten end-to-end checks, see README):
 
 - **P0-1** AA export no longer paints undecided sub-samples; `pixels_true`
   counts only proven coverage, and the applied AA level is reported.
@@ -49,11 +49,18 @@ nine end-to-end checks, see README):
   controls for the new monitor scale.
 - Printing renders on a cancellable worker thread and uses the printable
   area's aspect ratio instead of a fixed 4:3.
+- **P2-4 (partly)** failures now carry a machine-readable `GqError` from the
+  C ABI (`gq_last_error()` / `gq_strerror()`), the PNG writer reports *why*
+  an export failed (`gq_write_png_ex()` / `gq_png_result_name()`), and a
+  headless open prints the reason to stderr instead of a bare exit code.
+- **P2-5** the JSON document is read through a versioned loader: unknown
+  versions are rejected with a message instead of silently reinterpreted,
+  and `tools/check_json.py` (CTest `check_json`) round-trips a document.
 
 Still open (not addressed in this round): **P1-6** whole-frame re-render on
 every edit, **P2-1** splitting
 `native/main.cpp`, **P2-2** unifying the three render front-ends, **P2-4**
-structured diagnostics, **P2-5** JSON migration, and the **P3** product items
+structured diagnostics in the GUI, and the **P3** product items
 (per-relation styling, provenance, animation, scriptable CLI).  The numeric
 gaps (gamma/root edge cases beyond the four fixed here, precision escalation
 for ill-conditioned boxes, exact gcd for real intervals) remain as described
@@ -522,6 +529,12 @@ Fix: bundle the job state into one `struct RenderState` owned by the window, pas
 
 ### P2-4 — error handling collapses every failure into one string
 
+Fixed (C ABI and PNG export): `GqError`, `gq_last_error()` and `gq_strerror()`
+are part of the C ABI (version 3), `gq_write_png_ex()` returns a code with a
+message and `gq_png_result_name()` names it, and the headless GUI prints the
+reason to stderr.  The GUI's own `char err[512]` buffers remain as described
+below; that part is still open.
+
 Evidence: `char err[512]` buffers throughout (`graph_canvas.cpp:848-857`), `gq_write_png`
 returning 0/1 (`png_writer.cpp:68-73`), and `graph_canvas.cpp:915` mapping every PNG failure
 to `"Could not write PNG"`.
@@ -530,6 +543,11 @@ Fix: a small `enum class GqError` plus `const char *gq_strerror(GqError)`; keep 
 buffer for compatibility but make the code the contract. Effort **S**.
 
 ### P2-5 — hand-rolled JSON with a version field but no migration
+
+Fixed: `native/mini_json.h` is still hand-rolled (and fine at this size), but the
+document loader in `native/main.cpp` validates the parsed version before any
+field read, rejects unknown versions with a message, and `tools/check_json.py`
+round-trips a saved document through `--save-json`/`--open` in CTest.
 
 Evidence: `native/mini_json.h` (271 lines) is a bespoke parser/emitter; saved documents
 carry `"version": 1` (`main.cpp:981`) but `main.cpp:1059` reads fields without consulting

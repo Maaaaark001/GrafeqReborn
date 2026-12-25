@@ -10,14 +10,20 @@
   mean-value refinement for the boxes the plain enclosure cannot settle.
   Whatever it cannot prove falls through to Arb, so every `true`/`false`
   pixel is still proven.  On `tools/harness/bench.py` (`gqcli`) the total
-  render time drops from 225.6 ms to about 56 ms (circle 35.2 → 10.7,
-  exp 14.0 → 2.5, sincos 86.9 → 19.0, implicit 89.5 → 23.6 ms).
+  render time drops from 225.6 ms to 43.7 ms (circle 35.2 → 7.9,
+  exp 14.0 → 2.0, sincos 86.9 → 14.4, implicit 89.5 → 19.4 ms).
   Boxes that the pre-pass cannot decide but that provably contain both a
   satisfying and a failing point (opposite-sign witnesses at the corners,
   with continuity for the equalities) now return `Unknown` directly instead
   of asking Arb, which could only reach the same answer; Arb fallbacks drop
   from 3405 to 0 (circle), 1269 to 0 (exp), 3225 to 180 (sincos) and
   4511 to 1477 (implicit).
+  The mean-value refinement reuses the plain enclosures it just computed
+  instead of evaluating both children again, and it is skipped for boxes
+  whose widths are too large for the mean-value form to refine.
+  Point signs are memoised per box and the 3x3 inverse-function grid stops
+  once both signs are witnessed, which halves the point-sign cost on
+  `implicit`-style relations.
 - `GQ_EVAL_STATS=1` reports the fast/arb/escalate split and the cycle
   breakdown; `GQ_NO_FAST_EVAL=1` turns the pre-pass off for A/B runs.
 
@@ -27,6 +33,18 @@
   seven expression families the fast verdict is compared with the Arb
   evaluator and must never contradict it (44 381 boxes were decided by the
   pre-pass in the current run).
+
+### API
+
+- The C ABI reports machine-readable failures: `GqError`,
+  `gq_last_error()` and `gq_strerror()` (ABI version 3, purely additive),
+  and the PNG writer gained `gq_write_png_ex()`/`gq_png_result_name()` so
+  a caller can say *why* an export failed.
+- The GUI has a headless `--save-json` round trip and prints the reason to
+  stderr when a headless open fails, so a script can diagnose a bad
+  document instead of just seeing exit code 1.
+- New `tools/check_json.py` (CTest `check_json`) saves a document, reloads
+  it and checks the relations, view and display settings survive.
 
 ### Fixed
 

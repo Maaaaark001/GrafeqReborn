@@ -232,15 +232,17 @@ ctest --test-dir build --output-on-failure
 ```
 
 The CTest suite runs three compiled tests (`tests/test_abi.c`,
-`tests/test_polar_zoom.cpp` and `tests/test_fastdiff.cpp`) and nine
+`tests/test_polar_zoom.cpp` and `tests/test_fastdiff.cpp`) and ten
 end-to-end checks: syntax, binding
 modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
 invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
 pixel, a timeout is respected, non-ASCII paths work, deep nesting and
 out-of-range literals are rejected, and the fast interval path agrees with the
 Arb-only path pixel for pixel), the polar viewport, classic `.gqs`
-import/export, and `tools/check_runtime.py` (the runtime DLL closure matches
-the build layout).  The scripts need only the Python standard library.
+import/export, the JSON round trip (`tools/check_json.py`: save, reload,
+compare relations, view and display settings), and `tools/check_runtime.py`
+(the runtime DLL closure matches the build layout).
+The scripts need only the Python standard library.
 
 `tests/test_fastdiff.cpp` is the differential soundness test of the
 double-interval pre-pass: over about 84 000 random boxes spanning seven
@@ -486,10 +488,11 @@ ctest --test-dir build --output-on-failure
 ```
 
 CTest 包含三个编译测试（`tests/test_abi.c`、`tests/test_polar_zoom.cpp` 与 `tests/test_fastdiff.cpp`）
-和九个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
+和十个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
 可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
 超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝，以及双精度快速路径与
-纯 Arb 路径逐像素一致）、极坐标视口、经典 `.gqs` 导入导出，以及
+纯 Arb 路径逐像素一致）、极坐标视口、经典 `.gqs` 导入导出、
+JSON 往返（`tools/check_json.py`：保存、重载并比较关系、视口与显示设置），以及
 `tools/check_runtime.py`（运行时 DLL 闭包与构建布局一致）。脚本只用 Python 标准库。
 
 单独运行：
