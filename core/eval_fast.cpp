@@ -475,4 +475,24 @@ Tri evalBoolFast(const Expr &e, const Box &box) {
     }
 }
 
+bool evalSignFast(const Expr &diff, const Box &point, int *sign) {
+    // Same pre-pass as evalBoolFast, but for a single point: the interval of
+    // f(point) decides the side unless it straddles zero.  A point that lies
+    // on the curve within the rounding margin stays undecided here and is
+    // recognised by Arb (which reports the zero-width ball), so the fast path
+    // never turns a root into a side.
+    DI d;
+    if (!evalValueFast(diff, point, d) || !d.ok)
+        return false;
+    if (d.lo > 0.0) {
+        *sign = 1;
+        return true;
+    }
+    if (d.hi < 0.0) {
+        *sign = -1;
+        return true;
+    }
+    return false;
+}
+
 } // namespace gq

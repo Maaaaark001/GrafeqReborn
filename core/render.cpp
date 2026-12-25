@@ -99,6 +99,8 @@ struct Renderer {
     }
 
     long long fastCount = 0, arbCount = 0, escalateCount = 0;
+    long long fastTrue = 0, fastFalse = 0, arbTrue = 0, arbFalse = 0, arbUnknown = 0;
+    long long fastSign = 0, arbSign = 0;
 
     Tri evalPredicate(const Box &b) {
         ++evalCount;
@@ -116,11 +118,14 @@ struct Renderer {
             const Tri fast = evalBoolFast(*rel.root, b);
             if (fast != Tri::Unknown) {
                 ++fastCount;
+                if (fast == Tri::True) ++fastTrue; else ++fastFalse;
                 return fast;
             }
         }
         ++arbCount;
-        return evalBool(*rel.root, b);
+        const Tri t = evalBool(*rel.root, b);
+        if (t == Tri::True) ++arbTrue; else if (t == Tri::False) ++arbFalse; else ++arbUnknown;
+        return t;
     }
 
     void pixelRange(const Box &b, int &px0, int &px1, int &py0, int &py1) const {
@@ -193,8 +198,19 @@ struct Renderer {
         Box p;
         p.x0 = p.x1 = x;
         p.y0 = p.y1 = y;
+        // Double-interval pre-pass first: a point far from the curve is
+        // decided without an Arb evaluation.  Points that straddle zero (or
+        // lie on the curve within rounding error) fall through to Arb, which
+        // recognises the zero-width ball as a root.
+        int fast = 0;
+        if (evalSignFast(diffExpr, p, &fast)) {
+            ++evalCount;
+            ++fastSign;
+            return fast;
+        }
         Eval v = evalArith(diffExpr, p);
         ++evalCount;
+        ++arbSign;
         evalCheck();
         if (v.dom != Domain::Full) {
             if (ok) *ok = false;
@@ -505,6 +521,7 @@ struct Renderer {
     }
 
     void run(RenderResult &res) {
+        const char *statsEnv = std::getenv("GQ_EVAL_STATS");
         Box rootBox{xmin, xmax, ymin, ymax};
         renderBox(rootBox, startDepth);
         int nt = 0, nf = 0, nu = 0;
@@ -540,6 +557,11 @@ struct Renderer {
         else
             res.stop_reason = StopReason::FrontierExhausted;
         res.eval_count = evalCount;
+        if (statsEnv && *statsEnv) {
+            std::fprintf(stderr, "fast t=%lld f=%lld | arb t=%lld f=%lld u=%lld | escalate=%lld\n",
+                         fastTrue, fastFalse, arbTrue, arbFalse, arbUnknown, escalateCount);
+            std::fprintf(stderr, "pointSign fast=%lld arb=%lld\n", fastSign, arbSign);
+        }
         res.time_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         res.type = relationTypeName(rel);
         res.rgba.assign(size_t(w) * size_t(h) * 4, 0);

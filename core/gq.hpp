@@ -198,6 +198,11 @@ Tri evalBool(const Expr &e, const Box &box);
 // Tri::Unknown whenever it cannot prove the verdict (or meets a node it does
 // not handle); a True/False from it is sound and needs no Arb confirmation.
 Tri evalBoolFast(const Expr &e, const Box &box);
+// Sign of `diff` at a single point (a zero-width box) from the same pre-pass.
+// Returns 1 or -1 when the point provably lies on one side of the relation,
+// false when the pre-pass cannot decide: the caller then falls back to Arb,
+// which also recognises points that lie on the curve within rounding error.
+bool evalSignFast(const Expr &diff, const Box &point, int *sign);
 bool exprStructurallyEqual(const Expr &a, const Expr &b);
 bool exprIsBoolean(const Expr &e);
 bool exprContinuous(const Expr &e);
