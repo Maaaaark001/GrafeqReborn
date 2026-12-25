@@ -183,6 +183,8 @@ add_executable(GrafeqReborn WIN32
   native/ui_theme.h
   native/graph_canvas.cpp
   native/graph_canvas.h
+  native/polar_scope.cpp
+  native/polar_scope.h
   native/relation_utils.cpp
   native/relation_utils.h
   native/payload.h
@@ -238,6 +240,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_abi PRIVATE gqcore)
   gq_embed_runtime(test_abi)
   add_test(NAME abi COMMAND $<TARGET_FILE:test_abi>)
+
+  add_executable(test_polar_zoom tests/test_polar_zoom.cpp native/polar_scope.cpp)
+  target_include_directories(test_polar_zoom PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/native")
+  target_compile_options(test_polar_zoom PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  add_test(NAME polar_zoom COMMAND $<TARGET_FILE:test_polar_zoom>)
 
   set(GQ_CLI_TESTS
     check_syntax

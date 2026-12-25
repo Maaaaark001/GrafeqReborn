@@ -1,6 +1,7 @@
 #include "graph_canvas.h"
 
 #include "gq_c.h"
+#include "polar_scope.h"
 #include "png_writer.h"
 
 #include <algorithm>
@@ -10,6 +11,8 @@
 #include <windowsx.h>
 
 namespace {
+
+using namespace gu;
 
 constexpr wchar_t kCanvasClass[] = L"GrafEqRebornCanvas";
 
@@ -24,78 +27,6 @@ double niceStep(double span) {
 }
 
 constexpr double kPi = 3.14159265358979323846;
-
-// Polar view scope helpers.  Angles are degrees, 0 along +x, counter-clockwise.
-// The scope is clipped to the view rectangle as well, so a scope larger than
-// the visible area simply fills it.
-double polarAutoR(const GraphDoc &doc) {
-    return std::min((doc.xmax - doc.xmin) * 0.5, (doc.ymax - doc.ymin) * 0.5);
-}
-
-double polarRMax(const GraphDoc &doc) {
-    const double autoR = polarAutoR(doc);
-    if (std::isfinite(doc.polarRMax) && doc.polarRMax > 0.0)
-        return doc.polarRMax;
-    return autoR;
-}
-
-double polarRMin(const GraphDoc &doc, double rmax) {
-    double r = std::isfinite(doc.polarRMin) ? doc.polarRMin : 0.0;
-    if (r < 0.0)
-        r = 0.0;
-    if (r > rmax)
-        r = rmax;
-    return r;
-}
-
-// Returns the normalized start angle and positive span in degrees.  A span
-// >= 360 means the full circle.
-bool polarThetaScope(const GraphDoc &doc, double &start, double &span) {
-    double lo = std::isfinite(doc.polarThetaMin) ? doc.polarThetaMin : 0.0;
-    double hi = std::isfinite(doc.polarThetaMax) ? doc.polarThetaMax : 360.0;
-    if (hi - lo >= 360.0 - 1e-9) {
-        start = 0.0;
-        span = 360.0;
-        return false; // not partial
-    }
-    lo = std::fmod(lo, 360.0);
-    if (lo < 0.0)
-        lo += 360.0;
-    double delta = std::fmod(hi - doc.polarThetaMin, 360.0);
-    if (delta < 0.0)
-        delta += 360.0;
-    // Keep a full-circle default from becoming a zero-width sector due to
-    // floating-point rounding on 360.
-    if (delta < 1e-9 && std::fabs(hi - doc.polarThetaMin) > 1e-9)
-        delta = 0.0;
-    start = lo;
-    span = delta;
-    return true;
-}
-
-bool polarAngleAllowed(const GraphDoc &doc, double deg) {
-    double start = 0.0, span = 360.0;
-    if (!polarThetaScope(doc, start, span))
-        return true;
-    double d = std::fmod(deg - start, 360.0);
-    if (d < 0.0)
-        d += 360.0;
-    return d <= span + 1e-9;
-}
-
-bool polarPointAllowed(const GraphDoc &doc, double wx, double wy) {
-    const double rmax = polarRMax(doc);
-    const double rmin = polarRMin(doc, rmax);
-    const double r = std::hypot(wx, wy);
-    if (r + 1e-12 < rmin || r - 1e-12 > rmax)
-        return false;
-    if (r <= 1e-15)
-        return rmin <= 0.0;
-    double deg = std::atan2(wy, wx) * 180.0 / kPi;
-    if (deg < 0.0)
-        deg += 360.0;
-    return polarAngleAllowed(doc, deg);
-}
 
 struct PolarProjection {
     bool polar = false;
@@ -617,29 +548,7 @@ void GraphCanvas::zoomAt(int px, int py, double factor) {
     if (w <= 1 || h <= 1)
         return;
     if (doc->polar) {
-        const double rmax0 = polarRMax(*doc);
-        double rmin0 = polarRMin(*doc, rmax0);
-        const double rmid = (rmin0 + rmax0) * 0.5;
-        const double rhalf = std::max(1e-9, (rmax0 - rmin0) * 0.5 * factor);
-        if (rmid - rhalf < 0.0) {
-            doc->polarRMin = 0.0;
-            doc->polarRMax = rmid + rhalf;
-        } else {
-            doc->polarRMin = rmid - rhalf;
-            doc->polarRMax = rmid + rhalf;
-        }
-        if (!(doc->polarRMax > doc->polarRMin) ||
-            !std::isfinite(doc->polarRMin) || !std::isfinite(doc->polarRMax))
-            return;
-        double start = 0.0, span = 360.0;
-        if (polarThetaScope(*doc, start, span) && span < 360.0 - 1e-9) {
-            double half = std::clamp(span * 0.5 * factor, 0.01, 180.0);
-            const double mid = start + span * 0.5;
-            doc->polarThetaMin = mid - half;
-            doc->polarThetaMax = mid + half;
-        }
-        if (std::hypot(doc->polarRMax, 0.0) > 1e9 ||
-            (doc->polarRMax - doc->polarRMin) < 1e-8)
+        if (!zoomPolarScope(*doc, factor))
             return;
         layers.clear();
         invalidate();

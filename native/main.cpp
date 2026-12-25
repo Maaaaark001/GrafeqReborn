@@ -1,6 +1,7 @@
 #include "app_model.h"
 #include "graph_canvas.h"
 #include "mini_json.h"
+#include "polar_scope.h"
 #include "relation_utils.h"
 #include "gq_c.h"
 #include "payload.h"
@@ -800,22 +801,8 @@ void resetView() {
 
 void zoomView(double factor) {
     if (g.doc.polar) {
-        const double rmax = (std::isfinite(g.doc.polarRMax) && g.doc.polarRMax > 0.0)
-            ? g.doc.polarRMax : 10.0;
-        const double rmin = std::clamp(std::isfinite(g.doc.polarRMin)
-            ? g.doc.polarRMin : 0.0, 0.0, rmax);
-        const double rmid = (rmin + rmax) * 0.5;
-        const double rhalf = std::max(1e-9, (rmax - rmin) * 0.5 * factor);
-        g.doc.polarRMin = std::max(0.0, rmid - rhalf);
-        g.doc.polarRMax = rmid + rhalf;
-        double lo = std::isfinite(g.doc.polarThetaMin) ? g.doc.polarThetaMin : 0.0;
-        double hi = std::isfinite(g.doc.polarThetaMax) ? g.doc.polarThetaMax : 360.0;
-        if (std::fabs(hi - lo) < 360.0 - 1e-9 && std::fabs(hi - lo) > 1e-9) {
-            const double mid = (lo + hi) * 0.5;
-            const double half = std::clamp(std::fabs(hi - lo) * 0.5 * factor, 0.01, 180.0);
-            g.doc.polarThetaMin = mid - half;
-            g.doc.polarThetaMax = mid + half;
-        }
+        if (!gu::zoomPolarScope(g.doc, factor))
+            return;
         g.doc.modified = true;
         g.canvas.layers.clear();
         g.canvas.invalidate();
