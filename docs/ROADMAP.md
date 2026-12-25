@@ -228,11 +228,14 @@ resource (`CMakeLists.txt:140-149`). A fully static FLINT variant exists
 
 ### What `tools/check_*.py` covers
 
-The suite now has fourteen CTest entries: three compiled tests (`test_abi`,
+The suite now has fifteen CTest entries: three compiled tests (`test_abi`,
 `test_polar_zoom`, `test_fastdiff`) and the scripts below.  `check_soundness.py` asserts the
 soundness invariants, the AA coverage accounting and the timeout path;
 `check_gqs.py` covers the classic `.gqs` round trip and imports every
 installed classic graph when one is present.  `check_wheel_stress.py` and
+`check_export_errors.py` covers the headless export failure contract
+(`error <reason>: <detail>` report, stderr, non-zero exit, no partial PNG).
+`check_wheel_stress.py` and
 `tools/harness/` stay interactive helpers and are not part of CTest.
 
 | Script | Scope |
@@ -640,7 +643,7 @@ renderer settling the final frame. Depends on P1-6 for it to feel interactive. E
 script no longer has to set `GQ_BINDING_MODE`, and `--json` prints one machine-readable
 `GqStats` object on stdout (`{"ok":false,"error":...}` on failure), so the check scripts
 stop scraping text.  The subcommands and both flags are documented in the README, and
-`tools/check_binding.py` (CTest `check_binding`, 20 checks) covers them.
+`tools/check_binding.py` (CTest `check_binding`, 21 checks) covers them.
 
 ### P3-7 — per-monitor DPI and high-contrast themes (S)
 

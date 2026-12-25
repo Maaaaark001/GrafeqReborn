@@ -247,7 +247,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 The CTest suite runs three compiled tests (`tests/test_abi.c`,
-`tests/test_polar_zoom.cpp` and `tests/test_fastdiff.cpp`) and eleven
+`tests/test_polar_zoom.cpp` and `tests/test_fastdiff.cpp`) and twelve
 end-to-end checks: syntax, binding
 modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
 invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
@@ -258,6 +258,9 @@ import/export, the JSON round trip (`tools/check_json.py`: save, reload,
 compare relations, view and display settings), PNG provenance metadata
 (`tools/check_png_meta.py`), and `tools/check_runtime.py`
 (the runtime DLL closure matches the build layout).
+`tools/check_export_errors.py` checks the failure contract of a headless
+export: the report line names the `GqError` reason, stderr repeats it, the
+exit code is non-zero, and a failed export leaves no PNG behind.
 The scripts need only the Python standard library.
 
 `tests/test_fastdiff.cpp` is the differential soundness test of the
@@ -271,6 +274,7 @@ Run one by hand with:
 python tools/check_soundness.py build/gqcli.exe
 python tools/check_binding.py  build/gqcli.exe build/GrafeqReborn.exe
 python tools/check_polar.py    build/GrafeqReborn.exe
+python tools/check_export_errors.py build/GrafeqReborn.exe
 ```
 
 Each script prints `ok`/`FAIL` per case and a final `n/m … checks passed`.
@@ -517,12 +521,14 @@ ctest --test-dir build --output-on-failure
 ```
 
 CTest 包含三个编译测试（`tests/test_abi.c`、`tests/test_polar_zoom.cpp` 与 `tests/test_fastdiff.cpp`）
-和十一个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
+和十二个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
 可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
 超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝，以及双精度快速路径与
 纯 Arb 路径逐像素一致）、极坐标视口、经典 `.gqs` 导入导出、
 JSON 往返（`tools/check_json.py`：保存、重载并比较关系、视口与显示设置）、
 PNG 溯源元数据（`tools/check_png_meta.py`），以及 `tools/check_runtime.py`（运行时 DLL 闭包与构建布局一致）。脚本只用 Python 标准库。
+`tools/check_export_errors.py` 检查无窗口导出的失败约定：报告行写明 `GqError` 原因，
+stderr 重复同一原因，退出码非零，且失败的导出不会留下 PNG。
 
 单独运行：
 
@@ -530,6 +536,7 @@ PNG 溯源元数据（`tools/check_png_meta.py`），以及 `tools/check_runtime
 python tools/check_soundness.py build/gqcli.exe
 python tools/check_binding.py  build/gqcli.exe build/GrafeqReborn.exe
 python tools/check_polar.py    build/GrafeqReborn.exe
+python tools/check_export_errors.py build/GrafeqReborn.exe
 ```
 
 每个脚本逐例输出 `ok`/`FAIL`，最后给出 `n/m … checks passed`。
