@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cstdint>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -53,6 +55,17 @@ struct Renderer {
     // Cached (left - right) of the equality the IVT test looks at: one
     // expression evaluation per sample point instead of two.
     std::map<const Expr *, std::shared_ptr<Expr>> ivtDiffs;
+    // Point-sign memo for the IVT grid.  Neighbouring leaf boxes share
+    // corners and edge midpoints, so the same (x, y, expression) point is
+    // asked for several times per render.  A hit is a proof reuse: the sign
+    // of an expression at a point depends only on the point.
+    struct SignSlot {
+        const Expr *expr = nullptr;
+        double x = 0.0, y = 0.0;
+        signed char sign = 0;
+        bool ok = false;
+    };
+    std::vector<SignSlot> signCache;
 
     int startDepth = 0;
 
@@ -271,6 +284,37 @@ struct Renderer {
         return 0;
     }
 
+    int pointSignCached(const Expr &expr, double x, double y, bool *ok) {
+        if (signCache.empty())
+            signCache.resize(1u << 15);
+        const size_t mask = signCache.size() - 1;
+        uint64_t h = 0xcbf29ce484222325ull;
+        auto mix = [&h](uint64_t v) {
+            h ^= v;
+            h *= 0x100000001b3ull;
+            h ^= h >> 29;
+        };
+        mix(uint64_t(reinterpret_cast<uintptr_t>(&expr)));
+        mix(std::bit_cast<uint64_t>(x));
+        mix(std::bit_cast<uint64_t>(y));
+        SignSlot &slot = signCache[size_t(h) & mask];
+        if (slot.expr == &expr && slot.x == x && slot.y == y) {
+            if (ok) *ok = slot.ok;
+            return slot.sign;
+        }
+        // pointSign leaves *ok untouched on the fast path, so it must start
+        // as "proven" here or every cached hit would be treated as unknown.
+        bool localOk = true;
+        const int res = pointSign(expr, x, y, &localOk);
+        slot.expr = &expr;
+        slot.x = x;
+        slot.y = y;
+        slot.sign = static_cast<signed char>(res);
+        slot.ok = localOk;
+        if (ok) *ok = localOk;
+        return res;
+    }
+
     bool ivtForEquality(const Expr &eq, const Box &b) {
         if (eq.kind != NodeKind::Eq || eq.args.size() != 2)
             return false;
@@ -292,23 +336,34 @@ struct Renderer {
         // adaptive corner-then-midpoint order changed results without saving
         // any evaluations, because the corners of an undecided pixel almost
         // never disagree.
+        // Corners first, then the edge midpoints and the centre.  The loop
+        // stops as soon as both signs are witnessed: a sign change anywhere
+        // in the grid proves the zero, so the remaining points cannot change
+        // the verdict.  This matters because a leaf box on the curve usually
+        // shows the sign change at the first two corners.
         const double xs[3] = {b.x0, 0.5 * (b.x0 + b.x1), b.x1};
         const double ys[3] = {b.y0, 0.5 * (b.y0 + b.y1), b.y1};
+        static const int kOrder[9][2] = {
+            {0, 0}, {2, 0}, {0, 2}, {2, 2}, // corners
+            {1, 0}, {0, 1}, {2, 1}, {1, 2}, // edge midpoints
+            {1, 1},                         // centre
+        };
         bool havePos = false, haveNeg = false;
         bool allOk = true;
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                bool ok = true;
-                const int s = pointSign(diffExpr, xs[j], ys[i], &ok);
-                if (!ok) {
-                    allOk = false;
-                    continue;
-                }
-                if (s == 0)
-                    return true;
-                if (s > 0) havePos = true;
-                if (s < 0) haveNeg = true;
+        for (int k = 0; k < 9; ++k) {
+            bool ok = true;
+            const int s = pointSignCached(diffExpr, xs[kOrder[k][1]],
+                                          ys[kOrder[k][0]], &ok);
+            if (!ok) {
+                allOk = false;
+                continue;
             }
+            if (s == 0)
+                return true;
+            if (s > 0) havePos = true;
+            if (s < 0) haveNeg = true;
+            if (havePos && haveNeg)
+                return true;
         }
         // Some sample points may be unprovable (for example Arb's atan2 at
         // x=0), but exprContinuousOnBox already established continuity on
