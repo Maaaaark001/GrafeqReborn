@@ -567,14 +567,16 @@ bool evalAdFast(const Expr &e, const Box &box, AD &out) {
 // Plain interval value plus the mean-value refinement; the intersection of
 // the two sound enclosures is still a sound enclosure and much tighter for
 // oscillatory sums.
-bool evalValueFast(const Expr &e, const Box &box, DI &out) {
-    // Point boxes (leaf samples) and coarse boxes do not benefit from the
-    // mean-value form; the plain interval is enough and much cheaper.
+// The mean-value form of an enclosure.  `plain` is the already computed plain
+// interval of `e` over `box`; it is used when the derivative cannot be
+// enclosed, and when the mean-value form does not apply at all.
+static bool evalMeanValueFast(const Expr &e, const Box &box, const DI &plain,
+                              DI &out) {
     const double wx = box.x1 - box.x0, wy = box.y1 - box.y0;
-    if (wx <= 0.0 || wy <= 0.0 || std::max(wx, wy) >= 1.0)
-        return evalDIFast(e, box, out);
-    DI plain;
-    if (!evalDIFast(e, box, plain)) return false;
+    if (wx <= 0.0 || wy <= 0.0 || std::max(wx, wy) >= 1.0) {
+        out = plain;
+        return out.ok;
+    }
     AD onBox;
     if (!evalAdFast(e, box, onBox)) {
         out = plain;
@@ -598,6 +600,17 @@ bool evalValueFast(const Expr &e, const Box &box, DI &out) {
     }
     out = intersect(plain, mv);
     return out.ok;
+}
+
+bool evalValueFast(const Expr &e, const Box &box, DI &out) {
+    // Point boxes (leaf samples) and coarse boxes do not benefit from the
+    // mean-value form; the plain interval is enough and much cheaper.
+    const double wx = box.x1 - box.x0, wy = box.y1 - box.y0;
+    if (wx <= 0.0 || wy <= 0.0 || std::max(wx, wy) >= 1.0)
+        return evalDIFast(e, box, out);
+    DI plain;
+    if (!evalDIFast(e, box, plain)) return false;
+    return evalMeanValueFast(e, box, plain, out);
 }
 
 // Decide a comparison from two interval enclosures; Unknown when they
@@ -709,19 +722,20 @@ Tri evalBoolFast(const Expr &e, const Box &box) {
         if (evalDIFast(*e.args[0], box, a) && evalDIFast(*e.args[1], box, b)) {
             const Tri t = compareIntervals(e.kind, a, b);
             if (t != Tri::Unknown) return t;
-        }
-        // evalValueFast falls back to the plain enclosure for point boxes
-        // and for boxes wider than one unit, so the second attempt would
-        // repeat exactly the evaluation above and reach the same Unknown.
-        {
+            // Point boxes and boxes wider than one unit get nothing from the
+            // mean-value form, so the second attempt would repeat exactly the
+            // evaluation above and reach the same Unknown.
             const double wx = box.x1 - box.x0, wy = box.y1 - box.y0;
             if (wx <= 0.0 || wy <= 0.0 || std::max(wx, wy) >= 1.0)
                 return Tri::Unknown;
+            // Reuse the plain enclosures just computed instead of paying for
+            // them a second time inside evalValueFast.
+            if (!evalMeanValueFast(*e.args[0], box, a, a) ||
+                !evalMeanValueFast(*e.args[1], box, b, b))
+                return Tri::Unknown;
+            return compareIntervals(e.kind, a, b);
         }
-        if (!evalValueFast(*e.args[0], box, a) ||
-            !evalValueFast(*e.args[1], box, b))
-            return Tri::Unknown;
-        return compareIntervals(e.kind, a, b);
+        return Tri::Unknown;
     }
     default:
         return Tri::Unknown;

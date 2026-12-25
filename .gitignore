@@ -28,3 +28,7 @@ __pycache__/
 # Qt artifacts from any legacy checkout
 **/Qt6*.dll
 **/windeployqt*.exe
+
+# Scratch analysis output (never commit)
+/.tmp_*/
+.tmp_*
