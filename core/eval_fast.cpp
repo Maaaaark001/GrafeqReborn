@@ -25,6 +25,7 @@ constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 // A few ulps of relative margin for the rounding of a single IEEE operation.
 constexpr double kEps = 2e-15;
+constexpr double kFuncEps = 1e-14;
 constexpr double kTiny = 1e-300;
 constexpr double kTrigEps = 1e-14;
 
@@ -136,6 +137,94 @@ DI powInt(const DI &a, long long n) {
     return result;
 }
 
+// Outward-rounded enclosure of a monotone transcendental: the libm value at
+// an endpoint is taken as exact up to kFuncEps of relative error, which
+// covers correctly-rounded and near-correctly-rounded implementations.
+DI widen(double l, double h) {
+    if (!std::isfinite(l) || !std::isfinite(h)) return bad();
+    return make(l - kFuncEps * std::max(std::fabs(l), 1.0) - kTiny,
+                h + kFuncEps * std::max(std::fabs(h), 1.0) + kTiny);
+}
+DI monoInc(const DI &a, double (*f)(double)) {
+    if (!a.ok) return bad();
+    return widen(f(a.lo), f(a.hi));
+}
+DI monoDec(const DI &a, double (*f)(double)) {
+    if (!a.ok) return bad();
+    return widen(f(a.hi), f(a.lo));
+}
+DI expi(const DI &a) { return monoInc(a, std::exp); }
+DI logi(const DI &a) {
+    if (!a.ok || a.lo <= 0.0) return bad();
+    return monoInc(a, std::log);
+}
+DI log10i(const DI &a) {
+    if (!a.ok || a.lo <= 0.0) return bad();
+    return monoInc(a, std::log10);
+}
+DI log2i(const DI &a) {
+    if (!a.ok || a.lo <= 0.0) return bad();
+    return monoInc(a, std::log2);
+}
+DI sqrti(const DI &a) {
+    if (!a.ok || a.lo < 0.0) return bad();
+    return monoInc(a, std::sqrt);
+}
+DI tani(const DI &a) {
+    if (!a.ok) return bad();
+    const DI c = cosi(a);
+    if (!c.ok || (c.lo <= 0.0 && c.hi >= 0.0)) return bad();
+    return widen(std::tan(a.lo), std::tan(a.hi));
+}
+DI asini(const DI &a) {
+    if (!a.ok || a.lo < -1.0 || a.hi > 1.0) return bad();
+    return monoInc(a, std::asin);
+}
+DI acosi(const DI &a) {
+    if (!a.ok || a.lo < -1.0 || a.hi > 1.0) return bad();
+    return monoDec(a, std::acos);
+}
+DI atani(const DI &a) { return monoInc(a, std::atan); }
+DI sinhi(const DI &a) { return monoInc(a, std::sinh); }
+DI coshi(const DI &a) {
+    if (!a.ok) return bad();
+    const double l = std::cosh(a.lo), h = std::cosh(a.hi);
+    double lo = std::min(l, h);
+    if (a.lo <= 0.0 && a.hi >= 0.0) lo = 1.0;
+    return widen(lo, std::max(l, h));
+}
+DI tanhi(const DI &a) { return monoInc(a, std::tanh); }
+DI floori(const DI &a) {
+    if (!a.ok) return bad();
+    return make(std::floor(a.lo), std::ceil(a.hi));
+}
+DI ceili(const DI &a) {
+    if (!a.ok) return bad();
+    return make(std::ceil(a.lo), std::ceil(a.hi));
+}
+DI trunci(const DI &a) {
+    if (!a.ok) return bad();
+    return make(std::trunc(a.lo), std::trunc(a.hi));
+}
+DI roundi(const DI &a) {
+    if (!a.ok) return bad();
+    return make(std::round(a.lo), std::round(a.hi));
+}
+DI signi(const DI &a) {
+    if (!a.ok) return bad();
+    const double sl = a.lo > 0.0 ? 1.0 : (a.lo < 0.0 ? -1.0 : 0.0);
+    const double sh = a.hi > 0.0 ? 1.0 : (a.hi < 0.0 ? -1.0 : 0.0);
+    return make(sl, sh);
+}
+DI mini(const DI &a, const DI &b) {
+    if (!a.ok || !b.ok) return bad();
+    return make(std::min(a.lo, b.lo), std::min(a.hi, b.hi));
+}
+DI maxi(const DI &a, const DI &b) {
+    if (!a.ok || !b.ok) return bad();
+    return make(std::max(a.lo, b.lo), std::max(a.hi, b.hi));
+}
+
 // Plain interval value (no derivatives), used for point samples, for coarse
 // boxes where the mean-value form is not tighter, and as the base enclosure.
 bool evalDIFast(const Expr &e, const Box &box, DI &out) {
@@ -163,6 +252,55 @@ bool evalDIFast(const Expr &e, const Box &box, DI &out) {
         DI a;
         if (e.args.size() != 1 || !evalDIFast(*e.args[0], box, a)) return false;
         out = absi(a);
+        return out.ok;
+    }
+    case NodeKind::Sqrt:
+    case NodeKind::Exp:
+    case NodeKind::Log:
+    case NodeKind::Log10:
+    case NodeKind::Log2:
+    case NodeKind::Tan:
+    case NodeKind::Asin:
+    case NodeKind::Acos:
+    case NodeKind::Atan:
+    case NodeKind::Sinh:
+    case NodeKind::Cosh:
+    case NodeKind::Tanh:
+    case NodeKind::Floor:
+    case NodeKind::Ceil:
+    case NodeKind::Trunc:
+    case NodeKind::Round:
+    case NodeKind::Sign: {
+        DI a;
+        if (e.args.size() != 1 || !evalDIFast(*e.args[0], box, a)) return false;
+        switch (e.kind) {
+        case NodeKind::Sqrt: out = sqrti(a); break;
+        case NodeKind::Exp: out = expi(a); break;
+        case NodeKind::Log: out = logi(a); break;
+        case NodeKind::Log10: out = log10i(a); break;
+        case NodeKind::Log2: out = log2i(a); break;
+        case NodeKind::Tan: out = tani(a); break;
+        case NodeKind::Asin: out = asini(a); break;
+        case NodeKind::Acos: out = acosi(a); break;
+        case NodeKind::Atan: out = atani(a); break;
+        case NodeKind::Sinh: out = sinhi(a); break;
+        case NodeKind::Cosh: out = coshi(a); break;
+        case NodeKind::Tanh: out = tanhi(a); break;
+        case NodeKind::Floor: out = floori(a); break;
+        case NodeKind::Ceil: out = ceili(a); break;
+        case NodeKind::Trunc: out = trunci(a); break;
+        case NodeKind::Round: out = roundi(a); break;
+        default: out = signi(a); break;
+        }
+        return out.ok;
+    }
+    case NodeKind::Min:
+    case NodeKind::Max: {
+        if (e.args.size() != 2) return false;
+        DI a, b;
+        if (!evalDIFast(*e.args[0], box, a) || !evalDIFast(*e.args[1], box, b))
+            return false;
+        out = e.kind == NodeKind::Min ? mini(a, b) : maxi(a, b);
         return out.ok;
     }
     case NodeKind::Add:
@@ -315,6 +453,96 @@ bool evalAdFast(const Expr &e, const Box &box, AD &out) {
         out = adMake(sini(a.v), mul(c, a.dx), mul(c, a.dy));
         return out.ok;
     }
+    // The remaining elementary functions: value from the monotone helpers
+    // above, derivative from the chain rule.  A derivative that cannot be
+    // enclosed (a pole inside the box, a domain violation) leaves ok=false
+    // so the caller keeps the plain interval enclosure.
+    case NodeKind::Sqrt: {
+        if (e.args.size() != 1) return false;
+        AD a;
+        if (!evalAdFast(*e.args[0], box, a)) return false;
+        const DI v = sqrti(a.v);
+        const DI g = divi(one(), add(v, v));
+        out = adMake(v, mul(g, a.dx), mul(g, a.dy));
+        return out.ok;
+    }
+    case NodeKind::Exp: {
+        if (e.args.size() != 1) return false;
+        AD a;
+        if (!evalAdFast(*e.args[0], box, a)) return false;
+        const DI v = expi(a.v);
+        out = adMake(v, mul(v, a.dx), mul(v, a.dy));
+        return out.ok;
+    }
+    case NodeKind::Log:
+    case NodeKind::Log10:
+    case NodeKind::Log2: {
+        if (e.args.size() != 1) return false;
+        AD a;
+        if (!evalAdFast(*e.args[0], box, a)) return false;
+        DI v, g;
+        if (e.kind == NodeKind::Log) {
+            v = logi(a.v);
+            g = divi(one(), a.v);
+        } else if (e.kind == NodeKind::Log10) {
+            v = log10i(a.v);
+            g = divi(one(), mul(a.v, point(2.302585092994046)));
+        } else {
+            v = log2i(a.v);
+            g = divi(one(), mul(a.v, point(0.6931471805599453)));
+        }
+        out = adMake(v, mul(g, a.dx), mul(g, a.dy));
+        return out.ok;
+    }
+    case NodeKind::Tan: {
+        if (e.args.size() != 1) return false;
+        AD a;
+        if (!evalAdFast(*e.args[0], box, a)) return false;
+        const DI v = tani(a.v);
+        const DI g = add(one(), mul(v, v));
+        out = adMake(v, mul(g, a.dx), mul(g, a.dy));
+        return out.ok;
+    }
+    case NodeKind::Asin:
+    case NodeKind::Acos: {
+        if (e.args.size() != 1) return false;
+        AD a;
+        if (!evalAdFast(*e.args[0], box, a)) return false;
+        const DI t = sub(one(), mul(a.v, a.v));
+        const DI g = divi(one(), sqrti(t));
+        if (e.kind == NodeKind::Asin)
+            out = adMake(asini(a.v), mul(g, a.dx), mul(g, a.dy));
+        else
+            out = adMake(acosi(a.v), neg(mul(g, a.dx)), neg(mul(g, a.dy)));
+        return out.ok;
+    }
+    case NodeKind::Atan: {
+        if (e.args.size() != 1) return false;
+        AD a;
+        if (!evalAdFast(*e.args[0], box, a)) return false;
+        const DI g = divi(one(), add(one(), mul(a.v, a.v)));
+        out = adMake(atani(a.v), mul(g, a.dx), mul(g, a.dy));
+        return out.ok;
+    }
+    case NodeKind::Sinh:
+    case NodeKind::Cosh:
+    case NodeKind::Tanh: {
+        if (e.args.size() != 1) return false;
+        AD a;
+        if (!evalAdFast(*e.args[0], box, a)) return false;
+        if (e.kind == NodeKind::Sinh) {
+            const DI v = sinhi(a.v), g = coshi(a.v);
+            out = adMake(v, mul(g, a.dx), mul(g, a.dy));
+        } else if (e.kind == NodeKind::Cosh) {
+            const DI v = coshi(a.v), g = sinhi(a.v);
+            out = adMake(v, mul(g, a.dx), mul(g, a.dy));
+        } else {
+            const DI v = tanhi(a.v);
+            const DI g = sub(one(), mul(v, v));
+            out = adMake(v, mul(g, a.dx), mul(g, a.dy));
+        }
+        return out.ok;
+    }
     case NodeKind::Pow: {
         if (e.args.size() != 2) return false;
         if (e.args[1]->kind != NodeKind::Number) return false;
@@ -371,6 +599,42 @@ bool evalValueFast(const Expr &e, const Box &box, DI &out) {
     out = intersect(plain, mv);
     return out.ok;
 }
+
+// Decide a comparison from two interval enclosures; Unknown when they
+// overlap.  The same rules are used for the plain and the mean-value
+// enclosures so the two paths cannot drift apart.
+Tri compareIntervals(NodeKind kind, const DI &a, const DI &b) {
+    if (!a.ok || !b.ok) return Tri::Unknown;
+    switch (kind) {
+    case NodeKind::Eq:
+        if (a.hi < b.lo || b.hi < a.lo) return Tri::False;
+        if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) return Tri::True;
+        return Tri::Unknown;
+    case NodeKind::Ne:
+        if (a.hi < b.lo || b.hi < a.lo) return Tri::True;
+        if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) return Tri::False;
+        return Tri::Unknown;
+    case NodeKind::Lt:
+        if (a.hi < b.lo) return Tri::True;
+        if (a.lo >= b.hi) return Tri::False;
+        return Tri::Unknown;
+    case NodeKind::Le:
+        if (a.hi <= b.lo) return Tri::True;
+        if (a.lo > b.hi) return Tri::False;
+        return Tri::Unknown;
+    case NodeKind::Gt:
+        if (a.lo > b.hi) return Tri::True;
+        if (a.hi <= b.lo) return Tri::False;
+        return Tri::Unknown;
+    case NodeKind::Ge:
+        if (a.lo >= b.hi) return Tri::True;
+        if (a.hi < b.lo) return Tri::False;
+        return Tri::Unknown;
+    default:
+        return Tri::Unknown;
+    }
+}
+
 
 } // namespace
 
@@ -438,37 +702,18 @@ Tri evalBoolFast(const Expr &e, const Box &box) {
             }
         }
         DI a, b;
-        if (!evalValueFast(*e.args[0], box, a) ||
-            !evalValueFast(*e.args[1], box, b) || !a.ok || !b.ok)
-            return Tri::Unknown;
-        switch (e.kind) {
-        case NodeKind::Eq:
-            if (a.hi < b.lo || b.hi < a.lo) return Tri::False;
-            if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) return Tri::True;
-            return Tri::Unknown;
-        case NodeKind::Ne:
-            if (a.hi < b.lo || b.hi < a.lo) return Tri::True;
-            if (a.lo == a.hi && b.lo == b.hi && a.lo == b.lo) return Tri::False;
-            return Tri::Unknown;
-        case NodeKind::Lt:
-            if (a.hi < b.lo) return Tri::True;
-            if (a.lo >= b.hi) return Tri::False;
-            return Tri::Unknown;
-        case NodeKind::Le:
-            if (a.hi <= b.lo) return Tri::True;
-            if (a.lo > b.hi) return Tri::False;
-            return Tri::Unknown;
-        case NodeKind::Gt:
-            if (a.lo > b.hi) return Tri::True;
-            if (a.hi <= b.lo) return Tri::False;
-            return Tri::Unknown;
-        case NodeKind::Ge:
-            if (a.lo >= b.hi) return Tri::True;
-            if (a.hi < b.lo) return Tri::False;
-            return Tri::Unknown;
-        default:
-            return Tri::Unknown;
+        // The plain interval decides most boxes far from the curve; the
+        // mean-value form (three traversals plus a centre evaluation) only
+        // pays off where the plain enclosure overlaps, so it runs only
+        // after that cheaper attempt comes back undecided.
+        if (evalDIFast(*e.args[0], box, a) && evalDIFast(*e.args[1], box, b)) {
+            const Tri t = compareIntervals(e.kind, a, b);
+            if (t != Tri::Unknown) return t;
         }
+        if (!evalValueFast(*e.args[0], box, a) ||
+            !evalValueFast(*e.args[1], box, b))
+            return Tri::Unknown;
+        return compareIntervals(e.kind, a, b);
     }
     default:
         return Tri::Unknown;

@@ -17,6 +17,14 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+#if defined(__x86_64__) || defined(__i386__)
+// Cycle counter for the optional GQ_EVAL_STATS breakdown.  It is only read
+// when the statistics are switched on, so a normal render pays nothing.
+inline unsigned long long rdtscNow() { return __builtin_ia32_rdtsc(); }
+#else
+inline unsigned long long rdtscNow() { return 0; }
+#endif
+
 struct Renderer {
     const Relation &rel;
     const RenderOptions &opt;
@@ -98,9 +106,19 @@ struct Renderer {
             wasCancelled = true;
     }
 
-    long long fastCount = 0, arbCount = 0, escalateCount = 0;
-    long long fastTrue = 0, fastFalse = 0, arbTrue = 0, arbFalse = 0, arbUnknown = 0;
-    long long fastSign = 0, arbSign = 0;
+    // GQ_RENDER_STATS / GQ_EVAL_STATS breakdown.  The progressive frontier
+    // classifies boxes on several threads at once, so every counter is
+    // atomic; they are only read after the workers have been joined.
+    std::atomic<long long> fastCount{0}, arbCount{0}, escalateCount{0};
+    std::atomic<long long> fastTrue{0}, fastFalse{0}, arbTrue{0}, arbFalse{0},
+        arbUnknown{0};
+    std::atomic<long long> fastSign{0}, arbSign{0};
+    std::atomic<unsigned long long> cycFast{0}, cycArb{0};
+    std::atomic<unsigned long long> cycPred{0}, cycArbPred{0};
+    const bool stats = []() {
+        const char *v = std::getenv("GQ_EVAL_STATS");
+        return v && *v && std::string(v) != "0";
+    }();
 
     Tri evalPredicate(const Box &b) {
         ++evalCount;
@@ -115,7 +133,9 @@ struct Renderer {
             return v && *v && std::string(v) != "0";
         }();
         if (!noFast) {
+            const unsigned long long t1 = stats ? rdtscNow() : 0;
             const Tri fast = evalBoolFast(*rel.root, b);
+            if (stats) cycPred += rdtscNow() - t1;
             if (fast != Tri::Unknown) {
                 ++fastCount;
                 if (fast == Tri::True) ++fastTrue; else ++fastFalse;
@@ -123,7 +143,9 @@ struct Renderer {
             }
         }
         ++arbCount;
+        const unsigned long long t2 = stats ? rdtscNow() : 0;
         const Tri t = evalBool(*rel.root, b);
+        if (stats) cycArbPred += rdtscNow() - t2;
         if (t == Tri::True) ++arbTrue; else if (t == Tri::False) ++arbFalse; else ++arbUnknown;
         return t;
     }
@@ -203,12 +225,15 @@ struct Renderer {
         // lie on the curve within rounding error) fall through to Arb, which
         // recognises the zero-width ball as a root.
         int fast = 0;
+        const unsigned long long t0 = stats ? rdtscNow() : 0;
         if (evalSignFast(diffExpr, p, &fast)) {
+            if (stats) cycFast += rdtscNow() - t0;
             ++evalCount;
             ++fastSign;
             return fast;
         }
         Eval v = evalArith(diffExpr, p);
+        if (stats) cycArb += rdtscNow() - t0;
         ++evalCount;
         ++arbSign;
         evalCheck();
@@ -521,7 +546,7 @@ struct Renderer {
     }
 
     void run(RenderResult &res) {
-        const char *statsEnv = std::getenv("GQ_EVAL_STATS");
+        const unsigned long long tRun0 = stats ? rdtscNow() : 0;
         Box rootBox{xmin, xmax, ymin, ymax};
         renderBox(rootBox, startDepth);
         int nt = 0, nf = 0, nu = 0;
@@ -557,10 +582,17 @@ struct Renderer {
         else
             res.stop_reason = StopReason::FrontierExhausted;
         res.eval_count = evalCount;
-        if (statsEnv && *statsEnv) {
+        if (stats) {
+            const unsigned long long totalCyc = rdtscNow() - tRun0;
             std::fprintf(stderr, "fast t=%lld f=%lld | arb t=%lld f=%lld u=%lld | escalate=%lld\n",
-                         fastTrue, fastFalse, arbTrue, arbFalse, arbUnknown, escalateCount);
-            std::fprintf(stderr, "pointSign fast=%lld arb=%lld\n", fastSign, arbSign);
+                         fastTrue.load(), fastFalse.load(), arbTrue.load(),
+                         arbFalse.load(), arbUnknown.load(), escalateCount.load());
+            std::fprintf(stderr, "pointSign fast=%lld arb=%lld\n",
+                         fastSign.load(), arbSign.load());
+            std::fprintf(stderr, "cycles fast=%llu arb=%llu total=%llu\n",
+                         cycFast.load(), cycArb.load(), totalCyc);
+            std::fprintf(stderr, "cycles fastPred=%llu arbPred=%llu\n",
+                         cycPred.load(), cycArbPred.load());
         }
         res.time_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         res.type = relationTypeName(rel);
@@ -857,7 +889,7 @@ struct Renderer {
             if (*dbg && std::string(dbg) != "0")
                 std::fprintf(stderr,
                              "render stats: fast=%lld arb=%lld escalate=%lld\n",
-                             fastCount, arbCount, escalateCount);
+                             fastCount.load(), arbCount.load(), escalateCount.load());
         return true;
     }
 };

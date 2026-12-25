@@ -321,6 +321,12 @@ if(BUILD_TESTING)
   target_compile_options(test_polar_zoom PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
   add_test(NAME polar_zoom COMMAND $<TARGET_FILE:test_polar_zoom>)
 
+  add_executable(test_fastdiff tests/test_fastdiff.cpp)
+  target_compile_options(test_fastdiff PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(test_fastdiff PRIVATE gqcore)
+  gq_embed_runtime(test_fastdiff)
+  add_test(NAME fastdiff COMMAND $<TARGET_FILE:test_fastdiff>)
+
   set(GQ_CLI_TESTS
     check_syntax
     check_multiinv

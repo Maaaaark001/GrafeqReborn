@@ -6,7 +6,7 @@ always proven) and then by cost/benefit. Every item names a file:line.
 
 ## Status after the 2026-12-26 fix round
 
-The items below were fixed and are covered by `ctest` (two native tests plus
+The items below were fixed and are covered by `ctest` (three native tests plus
 nine end-to-end checks, see README):
 
 - **P0-1** AA export no longer paints undecided sub-samples; `pixels_true`
@@ -25,6 +25,12 @@ nine end-to-end checks, see README):
 - **P0-8** the C ABI is versioned: `GQ_ABI_VERSION`, `gq_abi_version()` and a
   `struct_size` prefix on `GqStats`.
 - **P1-1** compositing is single-pass (no five full-frame scratch buffers).
+- **P1-2 (mitigated)** most boxes are decided by a double-precision interval
+  pre-pass (`core/eval_fast.cpp`) before any Arb temporary is allocated, and
+  the mean-value form refines the ones the plain enclosure cannot settle.
+  `GQ_NO_FAST_EVAL=1` restores the old path for comparison and
+  `tests/test_fastdiff.cpp` checks the two never disagree.  Allocator traffic
+  now matters only for the boxes that escalate to Arb.
 - **P1-3** large renders split into up to 64 tiles.
 - **P1-4** a reduced AA level is reported as "requested Nx; memory budget".
 - **P1-5** PNG rows use adaptive filtering and carry a 96 DPI `pHYs` chunk.
@@ -44,8 +50,8 @@ nine end-to-end checks, see README):
 - Printing renders on a cancellable worker thread and uses the printable
   area's aspect ratio instead of a fixed 4:3.
 
-Still open (not addressed in this round): **P1-2** per-box Arb temporaries,
-**P1-6** whole-frame re-render on every edit, **P2-1** splitting
+Still open (not addressed in this round): **P1-6** whole-frame re-render on
+every edit, **P2-1** splitting
 `native/main.cpp`, **P2-2** unifying the three render front-ends, **P2-4**
 structured diagnostics, **P2-5** JSON migration, and the **P3** product items
 (per-relation styling, provenance, animation, scriptable CLI).  The numeric
@@ -412,6 +418,10 @@ and makes 8192² exports feasible on 8 GB machines. Effort **S**.
 
 ### P1-2 — per-box Arb temporaries dominate the hot loop
 
+*Partly addressed:* the double-interval pre-pass answers most boxes without
+touching Arb at all (see the status list above), so this item now applies to
+the escalated boxes only.
+
 Evidence — `core/eval.cpp:18-34` and the many `arb_init`/`arb_clear` pairs
 (`eval.cpp:96-99, 245-248, 433-472, 695-719, 772-783, 839-842`). The subtree cache is keyed
 by `Expr::shareId` but invalidated on every new box (`eval.cpp:480`: "A new box: every
@@ -652,7 +662,7 @@ Effort **S/M**.
 | 6 | `GqStats` size + ABI version (P0-8) | Protects the ABI the GUI itself uses | S | Very low |
 | 7 | Soundness + timeout + ABI tests in ctest (P2-6) | Prevents regressions of 1-5 | M | Low |
 | 8 | `compositeLayers` single pass (P1-1) | 1.3 GB → ~0 at 8192² | S | Low |
-| 9 | Arena + pass-scoped CSE (P1-2) | Largest CPU win | M | Medium — subtle invalidation |
+| 9 | Arena + pass-scoped CSE for escalated boxes (P1-2) | CPU win where the pre-pass escalates | M | Medium — subtle invalidation |
 | 10 | Frontier work queue (P1-3) | Scales past 4 cores | M | Medium |
 | 11 | `markCenterPixel` from the witness (P0-6) | Removes a construction-time false positive | S | Low |
 | 12 | Screen-DC-free export (P0-7) | Headless export, one compositing path | M | Low |

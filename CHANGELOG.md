@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- Box classification and point signs now go through a double-precision
+  interval pre-pass (`core/eval_fast.cpp`) that runs before any Arb
+  temporary is allocated: outward-rounded plain interval arithmetic plus a
+  mean-value refinement for the boxes the plain enclosure cannot settle.
+  Whatever it cannot prove falls through to Arb, so every `true`/`false`
+  pixel is still proven.  On `tools/harness/bench.py` (`gqcli`) the total
+  render time drops from 225.6 ms to about 72 ms (circle 35.2 → 16.7,
+  exp 14.0 → 3.8, sincos 86.9 → 22.7, implicit 89.5 → 28.5 ms).
+- `GQ_EVAL_STATS=1` reports the fast/arb/escalate split and the cycle
+  breakdown; `GQ_NO_FAST_EVAL=1` turns the pre-pass off for A/B runs.
+
+### Correctness
+
+- New `tests/test_fastdiff.cpp`: over about 84 000 random boxes spanning
+  seven expression families the fast verdict is compared with the Arb
+  evaluator and must never contradict it (44 381 boxes were decided by the
+  pre-pass in the current run).
+
+### Fixed
+
+- The progressive renderer's statistics counters were plain `long long`s
+  incremented from several classification threads at once; they are now
+  atomic, and the cycle counter is only read when `GQ_EVAL_STATS` is set.
+
 ## 1.0.1 — 2026-12-26
 
 ### Correctness

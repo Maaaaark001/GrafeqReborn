@@ -231,8 +231,9 @@ re-exported; the TLV reader and writer live in `native/`.
 ctest --test-dir build --output-on-failure
 ```
 
-The CTest suite runs two compiled tests (`tests/test_abi.c` and
-`tests/test_polar_zoom.cpp`) and nine end-to-end checks: syntax, binding
+The CTest suite runs three compiled tests (`tests/test_abi.c`,
+`tests/test_polar_zoom.cpp` and `tests/test_fastdiff.cpp`) and nine
+end-to-end checks: syntax, binding
 modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
 invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
 pixel, a timeout is respected, non-ASCII paths work, deep nesting and
@@ -240,6 +241,11 @@ out-of-range literals are rejected, and the fast interval path agrees with the
 Arb-only path pixel for pixel), the polar viewport, classic `.gqs`
 import/export, and `tools/check_runtime.py` (the runtime DLL closure matches
 the build layout).  The scripts need only the Python standard library.
+
+`tests/test_fastdiff.cpp` is the differential soundness test of the
+double-interval pre-pass: over about 84 000 random boxes spanning seven
+expression families it checks that a verdict from the fast path never
+contradicts the Arb evaluator.
 
 Run one by hand with:
 
@@ -253,6 +259,18 @@ Each script prints `ok`/`FAIL` per case and a final `n/m … checks passed`.
 `tools/check_wheel_stress.py` is an interactive stress helper (not part of
 CTest).  `tools/harness/` holds screenshots of a running window, a render
 benchmark, an ASCII layout dump and icon probes.
+
+### Runtime diagnostics
+
+A few environment variables turn on the renderer's optional instrumentation
+(they are diagnostic only; Arb stays the final authority):
+
+| Variable | Effect |
+|---|---|
+| `GQ_NO_FAST_EVAL` | `1` disables the double-interval pre-pass, so every decision goes through Arb.  `tools/check_soundness.py` renders the same view both ways and compares the pixels. |
+| `GQ_EVAL_STATS` | `1` prints the evaluator counters and the cycle breakdown (`fast`, `arb`, `escalate`, `cycles …`) to stderr after a render. |
+| `GQ_RENDER_STATS` | any non-empty value other than `0` prints the fast/arb/escalate counts of a progressive render. |
+| `GQ_SINGLE_THREAD` | any value classifies the progressive frontier on one thread, which makes runs comparable. |
 
 ### Known limitations and roadmap
 
@@ -467,7 +485,7 @@ gqcli gpu-info
 ctest --test-dir build --output-on-failure
 ```
 
-CTest 包含两个编译测试（`tests/test_abi.c` 与 `tests/test_polar_zoom.cpp`）
+CTest 包含三个编译测试（`tests/test_abi.c`、`tests/test_polar_zoom.cpp` 与 `tests/test_fastdiff.cpp`）
 和九个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
 可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
 超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝，以及双精度快速路径与
@@ -485,6 +503,17 @@ python tools/check_polar.py    build/GrafeqReborn.exe
 每个脚本逐例输出 `ok`/`FAIL`，最后给出 `n/m … checks passed`。
 `tools/check_wheel_stress.py` 是交互式压力脚本（不在 CTest 中）。
 `tools/harness/` 是窗口截图、渲染基准、ASCII 布局转储、图标探针等辅助工具。
+
+### 运行时诊断
+
+以下环境变量打开渲染器的可选诊断输出（只影响诊断，最终判定仍以 Arb 为准）：
+
+| 变量 | 作用 |
+|---|---|
+| `GQ_NO_FAST_EVAL` | 设为 `1` 关闭双精度区间预评估，所有判定都走 Arb。`tools/check_soundness.py` 会用两条路径渲染同一视图并比较像素。 |
+| `GQ_EVAL_STATS` | 设为 `1` 在渲染结束后向 stderr 输出评估器计数与周期分解（`fast`、`arb`、`escalate`、`cycles …`）。 |
+| `GQ_RENDER_STATS` | 设为任意非空值（`0` 除外）输出渐进渲染的 fast/arb/escalate 计数。 |
+| `GQ_SINGLE_THREAD` | 设任意值让渐进渲染的前沿单线程分类，便于对比。 |
 
 ### 已知限制与路线图
 
