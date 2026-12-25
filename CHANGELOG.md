@@ -1,6 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- The exact renderer has a double-precision interval pre-pass with a
+  mean-value refinement; boxes it cannot prove fall back to Arb, so the
+  verdict is unchanged.  Constant folding removes the degree suffix and
+  other constant subtrees, tautological parameter definitions (`A=cos(x)`
+  after substitution) are dropped at parse time, and the progressive
+  frontier is classified in parallel across cores.  The 1.4 M-pixel
+  "Sum of 10" example resolves 100 % in about 1.2 s (the old 4 s budget
+  stopped it at 41 %).
+
+### UI
+
+- The status bar no longer reports the GPU preview's point-sampled count
+  as "resolved": while the preview is shown it says "approximate preview"
+  and the percentage beside it is the rigorous one.  The preview is only
+  replaced once a rigorous frame is at least as resolved, so the number
+  never drops.
+- " · rendering..." and " · stopped: timeout" now actually appear (the
+  wide printf used `%s` where this UCRT wants `%ls`).
+- Draft/Normal keep the 4 s interactive budget; High/Complete run until the
+  target is reached or the view changes.
+
 ## 1.0.0 — 2026-12-26
+
 
 First public release.
 

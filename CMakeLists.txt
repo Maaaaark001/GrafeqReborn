@@ -79,6 +79,7 @@ set(GQ_RUNTIME_DLLS
 set(GQ_CORE_SOURCES
   core/parser.cpp
   core/eval.cpp
+  core/eval_fast.cpp
   core/render.cpp
   core/gq_c.cpp
   core/png_writer.cpp

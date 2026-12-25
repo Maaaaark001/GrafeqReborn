@@ -437,6 +437,240 @@ bool multiInvRangeGuard(const std::string &fwd,
         return false;
     }
 }
+// Conservative "defined on the whole domain" test.  It only justifies
+// rewriting a comparison of two identical trees into True/False, so anything
+// that can be partial (division, roots, logs, poles, gamma, mod, sets, ...)
+// returns false.
+bool exprTotal(const Expr &e) {
+    switch (e.kind) {
+    case NodeKind::Number:
+    case NodeKind::Pi:
+    case NodeKind::E:
+    case NodeKind::Var:
+        return true;
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Neg:
+    case NodeKind::Abs:
+    case NodeKind::Cos:
+    case NodeKind::Sin:
+    case NodeKind::Sinh:
+    case NodeKind::Cosh:
+    case NodeKind::Tanh:
+    case NodeKind::Asinh:
+    case NodeKind::Atan:
+    case NodeKind::Floor:
+    case NodeKind::Ceil:
+    case NodeKind::Round:
+    case NodeKind::RoundDown:
+    case NodeKind::Trunc:
+    case NodeKind::Sign:
+    case NodeKind::Min:
+    case NodeKind::Max:
+    case NodeKind::MinN:
+    case NodeKind::MaxN:
+        for (const auto &a : e.args)
+            if (!a || !exprTotal(*a))
+                return false;
+        return true;
+    case NodeKind::Div: {
+        if (e.args.size() != 2 || !e.args[0] || !e.args[1])
+            return false;
+        if (!exprTotal(*e.args[0]) || !exprTotal(*e.args[1]))
+            return false;
+        // A constant non-zero divisor is safe; the degree suffix (72*pi/180)
+        // is the common case.
+        const Expr &d = *e.args[1];
+        if (d.kind == NodeKind::Number)
+            return d.number != 0.0;
+        return d.kind == NodeKind::Pi || d.kind == NodeKind::E;
+    }
+    case NodeKind::Pow: {
+        if (e.args.size() != 2 || !e.args[0] || !e.args[1])
+            return false;
+        if (!exprTotal(*e.args[0]))
+            return false;
+        if (e.args[1]->kind != NodeKind::Number)
+            return false;
+        const double n = e.args[1]->number;
+        return n >= 0.0 && n == std::floor(n);
+    }
+    default:
+        return false;
+    }
+}
+
+bool sameTree(const Expr &a, const Expr &b) {
+    if (a.kind != b.kind || a.number != b.number || a.var != b.var ||
+        a.paramName != b.paramName || a.args.size() != b.args.size())
+        return false;
+    for (std::size_t i = 0; i < a.args.size(); ++i) {
+        if (!a.args[i] || !b.args[i])
+            return false;
+        if (!sameTree(*a.args[i], *b.args[i]))
+            return false;
+    }
+    return true;
+}
+
+// Parameter definitions turn into `cos(x) = cos(x)` after substitution.
+// Proving them true at evaluation time is cheap for Arb but it still costs a
+// full evaluation of both sides on every box, and it defeats the double
+// fast path.  Drop them once here, together with the boolean constants the
+// dropping exposes.
+std::shared_ptr<Expr> simplifyTautologies(const std::shared_ptr<Expr> &e) {
+    if (!e)
+        return e;
+    auto copy = std::make_shared<Expr>(*e);
+    copy->args.clear();
+    for (const auto &a : e->args)
+        copy->args.push_back(simplifyTautologies(a));
+    switch (copy->kind) {
+    case NodeKind::And:
+        if (copy->args.size() == 2) {
+            const NodeKind a = copy->args[0]->kind;
+            const NodeKind b = copy->args[1]->kind;
+            if (a == NodeKind::False || b == NodeKind::False)
+                return makeNode(NodeKind::False);
+            if (a == NodeKind::True)
+                return copy->args[1];
+            if (b == NodeKind::True)
+                return copy->args[0];
+        }
+        break;
+    case NodeKind::Or:
+        if (copy->args.size() == 2) {
+            const NodeKind a = copy->args[0]->kind;
+            const NodeKind b = copy->args[1]->kind;
+            if (a == NodeKind::True || b == NodeKind::True)
+                return makeNode(NodeKind::True);
+            if (a == NodeKind::False)
+                return copy->args[1];
+            if (b == NodeKind::False)
+                return copy->args[0];
+        }
+        break;
+    case NodeKind::Not:
+        if (copy->args.size() == 1) {
+            const NodeKind a = copy->args[0]->kind;
+            if (a == NodeKind::True)
+                return makeNode(NodeKind::False);
+            if (a == NodeKind::False)
+                return makeNode(NodeKind::True);
+        }
+        break;
+    case NodeKind::If:
+        if (copy->args.size() == 3) {
+            if (copy->args[0]->kind == NodeKind::True)
+                return copy->args[1];
+            if (copy->args[0]->kind == NodeKind::False)
+                return copy->args[2];
+        }
+        break;
+    case NodeKind::Eq:
+    case NodeKind::Ne:
+    case NodeKind::Lt:
+    case NodeKind::Le:
+    case NodeKind::Gt:
+    case NodeKind::Ge:
+        if (copy->args.size() == 2 && copy->args[0] && copy->args[1] &&
+            sameTree(*copy->args[0], *copy->args[1]) &&
+            exprTotal(*copy->args[0])) {
+            switch (copy->kind) {
+            case NodeKind::Eq:
+            case NodeKind::Le:
+            case NodeKind::Ge:
+                return makeNode(NodeKind::True);
+            default:
+                return makeNode(NodeKind::False);
+            }
+        }
+        break;
+    default:
+        break;
+    }
+    return copy;
+}
+
+// Fold subtrees with no variables (the degree suffix, cos(72), 2*pi, ...)
+// into one double constant.  This shrinks the tree the renderer walks on
+// every box and removes a handful of trig calls per evaluation.
+bool evalConstDouble(const Expr &e, double &out) {
+    switch (e.kind) {
+    case NodeKind::Number:
+        out = e.number;
+        return std::isfinite(out);
+    case NodeKind::Pi:
+        out = 3.14159265358979323846;
+        return true;
+    case NodeKind::E:
+        out = 2.71828182845904523536;
+        return true;
+    case NodeKind::Neg: {
+        double a = 0.0;
+        if (e.args.size() != 1 || !evalConstDouble(*e.args[0], a)) return false;
+        out = -a;
+        return true;
+    }
+    case NodeKind::Abs: {
+        double a = 0.0;
+        if (e.args.size() != 1 || !evalConstDouble(*e.args[0], a)) return false;
+        out = std::fabs(a);
+        return true;
+    }
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Div: {
+        if (e.args.size() != 2) return false;
+        double a = 0.0, b = 0.0;
+        if (!evalConstDouble(*e.args[0], a) || !evalConstDouble(*e.args[1], b))
+            return false;
+        switch (e.kind) {
+        case NodeKind::Add: out = a + b; break;
+        case NodeKind::Sub: out = a - b; break;
+        case NodeKind::Mul: out = a * b; break;
+        default:
+            if (b == 0.0) return false;
+            out = a / b;
+            break;
+        }
+        return std::isfinite(out);
+    }
+    case NodeKind::Cos:
+    case NodeKind::Sin: {
+        double a = 0.0;
+        if (e.args.size() != 1 || !evalConstDouble(*e.args[0], a)) return false;
+        out = e.kind == NodeKind::Cos ? std::cos(a) : std::sin(a);
+        return std::isfinite(out);
+    }
+    case NodeKind::Pow: {
+        if (e.args.size() != 2) return false;
+        double a = 0.0, b = 0.0;
+        if (!evalConstDouble(*e.args[0], a) || !evalConstDouble(*e.args[1], b))
+            return false;
+        out = std::pow(a, b);
+        return std::isfinite(out);
+    }
+    default:
+        return false;
+    }
+}
+
+std::shared_ptr<Expr> foldConstants(const std::shared_ptr<Expr> &e) {
+    if (!e)
+        return e;
+    auto copy = std::make_shared<Expr>(*e);
+    copy->args.clear();
+    for (const auto &a : e->args)
+        copy->args.push_back(foldConstants(a));
+    double value = 0.0;
+    if (evalConstDouble(*copy, value))
+        return makeNumber(value);
+    return copy;
+}
+
 std::shared_ptr<Expr> simplifyNestedInverses(const std::shared_ptr<Expr> &e) {
     if (!e)
         return e;
@@ -826,6 +1060,10 @@ public:
                 std::set<std::string> active;
                 root = substituteParams(root, definitions, active);
             }
+            // Parameter definitions such as A=cos(x) become tautologies after
+            // substitution; drop them before the tree is shared and numbered.
+            root = simplifyTautologies(root);
+            root = foldConstants(root);
             // f(arcF(t)) first: it removes multi-inverses that would
             // otherwise block the relation-level rewrites below.
             root = simplifyNestedInverses(root);

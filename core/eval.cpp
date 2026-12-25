@@ -321,6 +321,49 @@ bool exactRationalValue(const Expr &e, fmpq_t out) {
         const double v = e.number;
         if (!std::isfinite(v))
             return false;
+        // Constant folding turns a written fraction such as 1/3 into its
+        // nearest double.  When that double is not a small dyadic rational,
+        // recover the small fraction the text meant (continued fractions), so
+        // x^(1/3) still takes the real odd-root branch for negative x.
+        {
+            double x = v;
+            long long p0 = 0, q0 = 1, p1 = 1, q1 = 0;
+            bool found = false;
+            for (int i = 0; i < 24; ++i) {
+                const double a = std::floor(x);
+                if (!std::isfinite(a) || std::fabs(a) > 1e15)
+                    break;
+                const long long ai = static_cast<long long>(a);
+                const long long p2 = ai * p1 + p0;
+                const long long q2 = ai * q1 + q0;
+                if (q2 <= 0 || q2 > 4096 || std::llabs(p2) > 1000000)
+                    break;
+                p0 = p1; q0 = q1;
+                p1 = p2; q1 = q2;
+                const double frac = x - a;
+                if (std::fabs(frac) < 1e-15)
+                    break;
+                x = 1.0 / frac;
+                if (!std::isfinite(x))
+                    break;
+            }
+            if (q1 > 0 && q1 <= 4096) {
+                const double approx = double(p1) / double(q1);
+                if (std::fabs(approx - v) <= 1e-12 * std::max(1.0, std::fabs(v)))
+                    found = true;
+            }
+            if (found && q1 > 0 && q1 <= 4096) {
+                fmpz_t num, den;
+                fmpz_init(num);
+                fmpz_init(den);
+                fmpz_set_si(num, p1);
+                fmpz_set_si(den, q1);
+                fmpq_set_fmpz_frac(out, num, den);
+                fmpz_clear(num);
+                fmpz_clear(den);
+                return true;
+            }
+        }
         int exp2 = 0;
         const double m = std::frexp(v, &exp2);
         // v = m * 2^exp2 with |m| in [0.5, 1); m * 2^53 is an integer.
@@ -1723,6 +1766,11 @@ bool compareRealGcd(const Expr &e, const Box &box, Tri &result) {
 }
 
 } // namespace
+
+// Public wrapper for the fast evaluator's identical-tree shortcut.
+bool exprStructurallyEqual(const Expr &a, const Expr &b) {
+    return structurallyEqual(a, b);
+}
 
 Tri evalBool(const Expr &e, const Box &box) {
     switch (e.kind) {

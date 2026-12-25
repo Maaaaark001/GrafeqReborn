@@ -109,9 +109,10 @@ struct AppState {
     // GqStopReason of the last rigorous pass per layer, so the status bar can
     // say whether the leftovers are undecidable or merely unaffordable.
     std::vector<int> layerStop;
-    std::vector<Layer> cpuLayers;
-    std::vector<int> cpuUncertain;
     std::vector<unsigned char> previewShowing;
+    // A rigorous frame has been displayed for this layer: a late GPU preview
+    // must not replace it.
+    std::vector<unsigned char> rigorousShown;
     int pendingLayers = 0;
     bool exportInProgress = false;
     // The export and print jobs are joinable workers with cancellation flags.
@@ -528,9 +529,8 @@ void startRender() {
         initial.push_back(std::move(layer));
     }
     g.canvas.setLayers(std::move(initial));
-    g.cpuLayers.assign(g.canvas.layers.size(), Layer{});
-    g.cpuUncertain.assign(g.canvas.layers.size(), width * height);
     g.previewShowing.assign(g.canvas.layers.size(), 0);
+    g.rigorousShown.assign(g.canvas.layers.size(), 0);
     g.canvas.setRendering(true);
     g.layerUncertain.assign(visible.size(), width * height);
     g.layerTotal.assign(visible.size(), width * height);
@@ -2196,34 +2196,86 @@ void createMenu(HWND hwnd) {
     SetMenu(hwnd, bar);
 }
 
+void updateRenderStatus() {
+    long long total = 0, uncertain = 0;
+    const std::size_t count = std::min(g.layerUncertain.size(),
+                                       g.layerTotal.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        total += g.layerTotal[i];
+        uncertain += g.layerUncertain[i];
+    }
+    bool showingApprox = false;
+    for (unsigned char p : g.previewShowing)
+        if (p) { showingApprox = true; break; }
+    const double coverage = total > 0
+        ? 100.0 * double(total - uncertain) / double(total) : 100.0;
+    // Say *why* the leftovers remain.  "99.9 % resolved" alone cannot tell a
+    // curve pixel (undecidable at this resolution) from a pass that simply ran
+    // out of budget.  Severity rank, not enum order: a layer that ran out of
+    // time is far more actionable than one that merely reached its target or
+    // exhausted its frontier with sub-pixel leftovers.
+    auto stopSeverity = [](int r) -> int {
+        switch (r) {
+        // "cancelled" means a newer render replaced this one, not a property
+        // of the image, so it never explains a leftover.
+        case GQ_STOP_CANCELLED: return 0;
+        case GQ_STOP_TIMEOUT: return 5;
+        case GQ_STOP_DEPTH_CAP: return 4;
+        case GQ_STOP_LEAF_LIMIT: return 3;
+        case GQ_STOP_TARGET_REACHED: return 2;
+        case GQ_STOP_FRONTIER_EXHAUSTED: return 1;
+        default: return 0;
+        }
+    };
+    std::wstring reasonText;
+    if (g.pendingLayers == 0 && uncertain > 0) {
+        int worst = 0;
+        for (int s : g.layerStop)
+            if (stopSeverity(s) > stopSeverity(worst))
+                worst = s;
+        if (worst > 0)
+            reasonText = L" · stopped: " + toWide(gq_stop_reason_name(worst));
+    }
+    wchar_t buf[512];
+    if (showingApprox) {
+        // The canvas is showing the point-sampled GPU preview; say so, and
+        // keep the percentage next to it the rigorous interval figure.
+        std::swprintf(buf, 512,
+                      L"%d relation(s) · approximate preview · rigorous %.3f%% resolved · %lld uncertain px%ls%ls",
+                      int(g.canvas.layers.size()), coverage, uncertain,
+                      g.pendingLayers > 0 ? L" · rendering..." : L"",
+                      reasonText.c_str());
+    } else {
+        std::swprintf(buf, 512,
+                      L"%d relation(s) · %.3f%% resolved · %lld uncertain px%ls%ls",
+                      int(g.canvas.layers.size()), coverage, uncertain,
+                      g.pendingLayers > 0 ? L" · rendering..." : L"",
+                      reasonText.c_str());
+    }
+    setStatus(buf);
+}
+
 void handleRenderOutput(RenderOutput *out) {
         if (out->generation != g.generation) {
             delete out;
             return;
         }
         if (out->preview) {
+            const std::size_t slot = std::size_t(out->layerIndex);
             if (out->layerIndex >= 0 &&
-                out->layerIndex < int(g.canvas.layers.size()) &&
-                out->layerIndex < int(g.layerUncertain.size()) &&
-                out->layerIndex < int(g.layerFinal.size()) &&
-                !g.layerFinal[std::size_t(out->layerIndex)] &&
-                // <= so the final pass still lands when it resolves nothing
-                // more: that pass carries the antialiased edge shading.
-                out->uncertainPixels <= g.layerUncertain[std::size_t(out->layerIndex)] &&
+                slot < g.canvas.layers.size() &&
+                slot < g.layerFinal.size() &&
+                slot < g.previewShowing.size() &&
+                slot < g.rigorousShown.size() &&
+                !g.layerFinal[slot] && !g.rigorousShown[slot] &&
                 !out->layers.empty()) {
-                if (out->layerIndex < int(g.cpuLayers.size())) {
-                    g.cpuLayers[std::size_t(out->layerIndex)] =
-                        g.canvas.layers[std::size_t(out->layerIndex)];
-                    g.cpuUncertain[std::size_t(out->layerIndex)] =
-                        g.layerUncertain[std::size_t(out->layerIndex)];
-                }
-                g.canvas.layers[std::size_t(out->layerIndex)] = std::move(out->layers[0]);
-                if (out->layerIndex < int(g.previewShowing.size()))
-                    g.previewShowing[std::size_t(out->layerIndex)] = 1;
-                if (out->layerIndex < int(g.layerUncertain.size()))
-                    g.layerUncertain[std::size_t(out->layerIndex)] = out->uncertainPixels;
+                // The preview is point-sampled, not a proof.  Show it while
+                // the rigorous render is still coarse, but keep its count out
+                // of the status line's resolved figure.
+                g.canvas.layers[slot] = std::move(out->layers[0]);
+                g.previewShowing[slot] = 1;
                 g.canvas.invalidate();
-                setStatus(L"GPU preview ready; refining rigorously...");
+                updateRenderStatus();
             }
             delete out;
             return;
@@ -2240,28 +2292,20 @@ void handleRenderOutput(RenderOutput *out) {
             if (out->layerIndex >= 0 && out->layerIndex < int(g.canvas.layers.size()) &&
                 !out->layers.empty()) {
                 const std::size_t slot = std::size_t(out->layerIndex);
-                const bool showingPreview = slot < g.previewShowing.size() &&
-                                            g.previewShowing[slot] != 0;
-                const bool previewAtLeastAsGood =
-                    !showingPreview || slot >= g.layerUncertain.size() ||
-                    out->uncertainPixels <= g.layerUncertain[slot];
-                if (previewAtLeastAsGood) {
-                    g.canvas.layers[slot] = std::move(out->layers[0]);
-                    if (slot < g.previewShowing.size())
-                        g.previewShowing[slot] = 0;
-                    if (slot < g.layerUncertain.size() &&
-                        slot < g.layerTotal.size()) {
-                        g.layerUncertain[slot] = out->uncertainPixels;
-                        g.layerTotal[slot] = out->width * out->height;
-                    }
-                    g.canvas.invalidate();
-                } else if (slot < g.cpuLayers.size()) {
-                    // Keep the newest rigorous CPU pass while the sharper
-                    // approximate GPU preview is still displayed.
-                    g.cpuLayers[slot] = std::move(out->layers[0]);
-                    if (slot < g.cpuUncertain.size())
-                        g.cpuUncertain[slot] = out->uncertainPixels;
-                }
+                // The rigorous frame is always displayed, so the image and
+                // the status line advance together, pass by pass.  The GPU
+                // preview is only the placeholder shown before the first
+                // rigorous frame arrives.
+                g.canvas.layers[slot] = std::move(out->layers[0]);
+                if (slot < g.layerUncertain.size())
+                    g.layerUncertain[slot] = out->uncertainPixels;
+                if (slot < g.layerTotal.size())
+                    g.layerTotal[slot] = out->width * out->height;
+                if (slot < g.previewShowing.size())
+                    g.previewShowing[slot] = 0;
+                if (slot < g.rigorousShown.size())
+                    g.rigorousShown[slot] = 1;
+                g.canvas.invalidate();
             }
             if (out->final && out->layerIndex >= 0 &&
                 out->layerIndex < int(g.layerFinal.size()))
@@ -2269,68 +2313,11 @@ void handleRenderOutput(RenderOutput *out) {
             if (out->final && out->layerIndex >= 0 &&
                 out->layerIndex < int(g.layerStop.size()))
                 g.layerStop[std::size_t(out->layerIndex)] = out->stopReason;
-            if (out->final && out->layerIndex >= 0 &&
-                out->layerIndex < int(g.previewShowing.size()) &&
-                g.previewShowing[std::size_t(out->layerIndex)] &&
-                out->layerIndex < int(g.cpuLayers.size()) &&
-                out->layerIndex < int(g.canvas.layers.size()) &&
-                g.cpuLayers[std::size_t(out->layerIndex)].width > 0) {
-                const std::size_t slot = std::size_t(out->layerIndex);
-                g.canvas.layers[slot] = std::move(g.cpuLayers[slot]);
-                g.previewShowing[slot] = 0;
-                if (slot < g.cpuUncertain.size())
-                    g.layerUncertain[slot] = g.cpuUncertain[slot];
-                g.canvas.invalidate();
-            }
             if (out->final && g.pendingLayers > 0)
                 --g.pendingLayers;
             if (g.pendingLayers == 0)
                 g.canvas.setRendering(false);
-            long long total = 0, uncertain = 0;
-            const std::size_t count = std::min(g.layerUncertain.size(),
-                                               g.layerTotal.size());
-            for (std::size_t i = 0; i < count; ++i) {
-                total += g.layerTotal[i];
-                uncertain += g.layerUncertain[i];
-            }
-            const double coverage = total > 0
-                ? 100.0 * double(total - uncertain) / double(total) : 100.0;
-            // Say *why* the leftovers remain.  "99.9 % resolved" alone cannot
-            // tell a curve pixel (undecidable at this resolution) from a pass
-            // that simply ran out of budget.
-            // Severity rank, not enum order: a layer that ran out of time is
-            // far more actionable than one that merely reached its target or
-            // exhausted its frontier with sub-pixel leftovers.
-            auto stopSeverity = [](int r) -> int {
-                switch (r) {
-                // "cancelled" means a newer render replaced this one, not a
-                // property of the image, so it never explains a leftover.
-                case GQ_STOP_CANCELLED: return 0;
-                case GQ_STOP_TIMEOUT: return 5;
-                case GQ_STOP_DEPTH_CAP: return 4;
-                case GQ_STOP_LEAF_LIMIT: return 3;
-                case GQ_STOP_TARGET_REACHED: return 2;
-                case GQ_STOP_FRONTIER_EXHAUSTED: return 1;
-                default: return 0;
-                }
-            };
-            std::wstring reasonText;
-            if (g.pendingLayers == 0 && uncertain > 0) {
-                int worst = 0;
-                for (int s : g.layerStop)
-                    if (stopSeverity(s) > stopSeverity(worst))
-                        worst = s;
-                if (worst > 0)
-                    reasonText = L" · stopped: " +
-                        toWide(gq_stop_reason_name(worst));
-            }
-            wchar_t buf[512];
-            std::swprintf(buf, 512,
-                          L"%d relation(s) · %.3f%% resolved · %lld uncertain px%s%s",
-                          int(g.canvas.layers.size()), coverage, uncertain,
-                          g.pendingLayers > 0 ? L" · rendering..." : L"",
-                          reasonText.c_str());
-            setStatus(buf);
+            updateRenderStatus();
         }
         delete out;
 }
@@ -2639,6 +2626,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (code == CBN_SELCHANGE) {
                 const int idx = int(SendMessageW(g.quality, CB_GETCURSEL, 0, 0));
                 g.qualityTarget = idx == 0 ? 90.0 : idx == 2 ? 99.999 : idx == 3 ? 100.0 : 99.9;
+                // Draft and Normal keep the 4 s interactive budget so a hard
+                // relation cannot pin a core forever.  High and Complete are
+                // an explicit opt-in: they run until the target is reached or
+                // the view changes (the render is cancellable).
+                g.renderTimeoutMs = idx >= 2 ? -1 : 4000;
                 scheduleRender();
             }
             return 0;

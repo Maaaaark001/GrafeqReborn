@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -27,12 +28,14 @@ struct Renderer {
     bool curveUncertain = false;
     bool leafRefine = true;
     bool keepState = false;
-    int maxDepthSeen = 0;
-    bool sawDepthCap = false;
-    bool wasCancelled = false;
+    // The progressive frontier is classified by several threads at once, so
+    // the counters and flags below are atomic.
+    std::atomic<int> maxDepthSeen{0};
+    std::atomic<bool> sawDepthCap{false};
+    std::atomic<bool> wasCancelled{false};
     std::vector<unsigned char> state; // 0=false, 1=true, 2=uncertain
-    unsigned long long evalCount = 0;
-    bool timedOut = false;
+    std::atomic<unsigned long long> evalCount{0};
+    std::atomic<bool> timedOut{false};
     bool noDeadline = false;
     Clock::time_point start;
     Clock::time_point deadline;
@@ -95,9 +98,28 @@ struct Renderer {
             wasCancelled = true;
     }
 
+    long long fastCount = 0, arbCount = 0, escalateCount = 0;
+
     Tri evalPredicate(const Box &b) {
         ++evalCount;
         evalCheck();
+        // Double-precision interval pre-pass: decides the easy boxes at a
+        // fraction of Arb's cost.  Anything it cannot prove falls through to
+        // the rigorous evaluator, so the verdict is always sound.  The
+        // GQ_NO_FAST_EVAL switch exists for the regression tests, which
+        // compare the two paths pixel for pixel.
+        static const bool noFast = []() {
+            const char *v = std::getenv("GQ_NO_FAST_EVAL");
+            return v && *v && std::string(v) != "0";
+        }();
+        if (!noFast) {
+            const Tri fast = evalBoolFast(*rel.root, b);
+            if (fast != Tri::Unknown) {
+                ++fastCount;
+                return fast;
+            }
+        }
+        ++arbCount;
         return evalBool(*rel.root, b);
     }
 
@@ -365,6 +387,7 @@ struct Renderer {
         bool r = sampleLeaf(b, undecided, wx, wy);
         if (r || !undecided)
             return r;
+        ++escalateCount;
         const slong saved = evalPrecision();
         static const slong levels[] = {160, 320};
         for (slong prec : levels) {
@@ -655,6 +678,55 @@ struct Renderer {
         }
     }
 
+    // Classify one box of the progressive frontier.  The outputs are passed
+    // in so a parallel pass can give every worker its own vectors; nothing
+    // here touches shared mutable state except the atomic flags above and the
+    // per-thread evaluator caches.
+    void processFrontierBox(const Box &b, int depth, std::vector<Box> &trueOut,
+                            std::vector<Box> &uncertainOut,
+                            std::vector<Box> &nextOut) {
+        if (timedOut || (opt.cancelled && opt.cancelled())) {
+            nextOut.push_back(b);
+            return;
+        }
+        const Tri t = evalPredicate(b);
+        if (t == Tri::True) {
+            trueOut.push_back(b);
+            return;
+        }
+        if (t == Tri::False)
+            return;
+        if (timedOut) {
+            nextOut.push_back(b);
+            return;
+        }
+        int px0, px1, py0, py1;
+        pixelRange(b, px0, px1, py0, py1);
+        if (isLeafBox(b, px0, px1, py0, py1)) {
+            bool undecided = false;
+            if (pixelSatisfies(b, undecided))
+                trueOut.push_back(b);
+            else if (undecided)
+                uncertainOut.push_back(b);
+            return;
+        }
+        if (depth >= maxDepth) {
+            sawDepthCap = true;
+            uncertainOut.push_back(b);
+            return;
+        }
+        const double xm = 0.5 * (b.x0 + b.x1);
+        const double ym = 0.5 * (b.y0 + b.y1);
+        if (xm == b.x0 || xm == b.x1 || ym == b.y0 || ym == b.y1) {
+            uncertainOut.push_back(b);
+            return;
+        }
+        nextOut.push_back(Box{b.x0, xm, b.y0, ym});
+        nextOut.push_back(Box{xm, b.x1, b.y0, ym});
+        nextOut.push_back(Box{b.x0, xm, ym, b.y1});
+        nextOut.push_back(Box{xm, b.x1, ym, b.y1});
+    }
+
     bool runProgressive(RenderResult &res, double targetPercent,
                         RenderProgressFn progress, void *user) {
         resolvedTrue.clear();
@@ -671,57 +743,50 @@ struct Renderer {
         while (!frontier.empty() && !timedOut && !cancelled()) {
             std::vector<Box> next;
             next.reserve(frontier.size() * 4);
-            for (size_t i = 0; i < frontier.size(); ++i) {
-                const Box b = frontier[i];
-                if (cancelled()) {
-                    for (size_t j = i; j < frontier.size(); ++j)
-                        next.push_back(frontier[j]);
-                    wasCancelled = true;
-                    break;
+            // Classify the frontier.  The per-box work is independent, so a
+            // pass with enough boxes is split over the cores; the evaluator
+            // caches are thread-local, and the shared flags are atomic.
+            const unsigned hw = std::thread::hardware_concurrency();
+            const bool useThreads = hw >= 2 && frontier.size() >= 2048 &&
+                                    !std::getenv("GQ_SINGLE_THREAD");
+            if (useThreads) {
+                struct Part {
+                    std::vector<Box> t, u, n;
+                };
+                const int nthreads = int(std::min<unsigned>(hw, 8));
+                const std::vector<Box> &front = frontier;
+                std::vector<Part> parts;
+                parts.resize(std::size_t(nthreads));
+                std::vector<std::thread> pool;
+                pool.reserve(std::size_t(nthreads));
+                for (int t = 0; t < nthreads; ++t) {
+                    const std::size_t lo =
+                        frontier.size() * std::size_t(t) / std::size_t(nthreads);
+                    const std::size_t hi =
+                        frontier.size() * std::size_t(t + 1) / std::size_t(nthreads);
+                    pool.emplace_back([this, &front, &parts, t, lo, hi, depth]() {
+                        Part &p = parts[std::size_t(t)];
+                        p.t.reserve((hi - lo) / 4 + 1);
+                        p.u.reserve((hi - lo) / 4 + 1);
+                        p.n.reserve((hi - lo) + 1);
+                        for (std::size_t i = lo; i < hi; ++i)
+                            processFrontierBox(front[i], depth, p.t, p.u, p.n);
+                    });
                 }
-                if (timedOut) {
-                    next.push_back(b);
-                    continue;
+                for (auto &th : pool)
+                    th.join();
+                for (Part &p : parts) {
+                    resolvedTrue.insert(resolvedTrue.end(), p.t.begin(), p.t.end());
+                    resolvedUncertain.insert(resolvedUncertain.end(), p.u.begin(),
+                                             p.u.end());
+                    next.insert(next.end(), p.n.begin(), p.n.end());
                 }
-                const Tri t = evalPredicate(b);
-                if (t == Tri::True) {
-                    resolvedTrue.push_back(b);
-                    continue;
-                }
-                if (t == Tri::False)
-                    continue;
-                if (timedOut) {
-                    next.push_back(b);
-                    continue;
-                }
-
-                int px0, px1, py0, py1;
-                pixelRange(b, px0, px1, py0, py1);
-                const bool onePixel = isLeafBox(b, px0, px1, py0, py1);
-                if (onePixel) {
-                    bool undecided = false;
-                    if (pixelSatisfies(b, undecided))
-                        resolvedTrue.push_back(b);
-                    else if (undecided)
-                        resolvedUncertain.push_back(b);
-                    continue;
-                }
-                if (depth >= maxDepth) {
-                    sawDepthCap = true;
-                    resolvedUncertain.push_back(b);
-                    continue;
-                }
-                const double xm = 0.5 * (b.x0 + b.x1);
-                const double ym = 0.5 * (b.y0 + b.y1);
-                if (xm == b.x0 || xm == b.x1 || ym == b.y0 || ym == b.y1) {
-                    resolvedUncertain.push_back(b);
-                    continue;
-                }
-                next.push_back(Box{b.x0, xm, b.y0, ym});
-                next.push_back(Box{xm, b.x1, b.y0, ym});
-                next.push_back(Box{b.x0, xm, ym, b.y1});
-                next.push_back(Box{xm, b.x1, ym, b.y1});
+            } else {
+                for (const Box &b : frontier)
+                    processFrontierBox(b, depth, resolvedTrue, resolvedUncertain, next);
             }
+            if (cancelled())
+                wasCancelled = true;
             frontier.swap(next);
             if (wasCancelled)
                 break;
@@ -766,6 +831,11 @@ struct Renderer {
             if (progress)
                 progress(res, user);
         }
+        if (const char *dbg = std::getenv("GQ_RENDER_STATS"))
+            if (*dbg && std::string(dbg) != "0")
+                std::fprintf(stderr,
+                             "render stats: fast=%lld arb=%lld escalate=%lld\n",
+                             fastCount, arbCount, escalateCount);
         return true;
     }
 };

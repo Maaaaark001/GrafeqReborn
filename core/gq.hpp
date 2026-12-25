@@ -191,6 +191,11 @@ bool renderRelationProgressive(const Relation &rel, const RenderOptions &opts,
 Eval evalArith(const Expr &e, const Box &box);
 enum class Tri { False, Unknown, True };
 Tri evalBool(const Expr &e, const Box &box);
+// Double-precision interval pre-pass used by the renderer.  It returns
+// Tri::Unknown whenever it cannot prove the verdict (or meets a node it does
+// not handle); a True/False from it is sound and needs no Arb confirmation.
+Tri evalBoolFast(const Expr &e, const Box &box);
+bool exprStructurallyEqual(const Expr &a, const Expr &b);
 bool exprIsBoolean(const Expr &e);
 bool exprContinuous(const Expr &e);
 bool exprContinuousOnBox(const Expr &e, const Box &box);

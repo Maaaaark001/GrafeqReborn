@@ -117,6 +117,42 @@ def main():
               'uncertain=0' in last[-1] and 'complete=1' in last[-1],
               'preview leaf does not mark decided-false pixels uncertain')
 
+        # 11. The double-interval fast path must agree with the Arb-only
+        #     evaluator: the fast pre-pass may only return a verdict the
+        #     rigorous evaluator would also accept.  GQ_NO_FAST_EVAL=1 turns
+        #     it off for the comparison; the report line (minus its timing)
+        #     must be identical.
+        def report(rel, extra_env):
+            env = dict(os.environ)
+            env.update(extra_env)
+            out_png = str(Path(td) / 'fast_cmp.png')
+            alpha = Path(td) / 'fast_cmp.raw'
+            p = subprocess.run([EXE, 'render-aa', rel, out_png,
+                                '--range', '-2', '2', '-2', '2',
+                                '--size', '160', '160', '--timeout', '8000',
+                                '--depth', '10', '--aa', '1',
+                                '--alpha-raw', str(alpha)],
+                               capture_output=True, text=True, env=env, timeout=120)
+            line = [ln for ln in p.stdout.splitlines()
+                    if ln.startswith('ok ') or ln.startswith('error')]
+            text = line[-1] if line else p.stderr.strip()
+            text = re.sub(r' ms=.*', '', text)
+            text = re.sub(r' evals=\d+', '', text)
+            data = alpha.read_bytes() if alpha.exists() else b''
+            return text, data
+
+        relations = ['y=sin(x*y)', 'y=sin(1/x)', 'x^2+y^2<9', 'y=cos(x)^2',
+                     'sin(x)*sin(y)>=cos(x)+cos(y)', 'y=x^(1/3)', 'y=floor(x)',
+                     'abs(x)+abs(y)<4', 'y=tan(x)', 'y=exp(-x^2)*sin(3x)']
+        same = 0
+        for rel in relations:
+            a = report(rel, {})
+            b = report(rel, {'GQ_NO_FAST_EVAL': '1'})
+            if a == b and len(a[1]) > 0:
+                same += 1
+        check(same == len(relations),
+              'fast interval path agrees with Arb on %d relations' % same)
+
     print('%d/%d soundness checks passed' % (passed, total))
     return 0 if passed == total else 1
 

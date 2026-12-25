@@ -43,7 +43,15 @@ arithmetic proof that the box it covers belongs to the solution set.
   the measured covered fraction of each pixel, A4/Letter page setup, and a
   headless export mode for build scripts.
 - **Fast preview.**  A Direct3D 11 preview path keeps the interactive canvas
-  responsive; the exact engine takes over for the final passes and for export.
+  responsive.  It is point-sampled, not a proof: while it is on screen the
+  status line says *approximate preview* and the percentage beside it is still
+  the rigorous interval figure; the first rigorous pass replaces the preview,
+  and the image then refines pass by pass with that figure.  Export always
+  uses the exact engine.  The exact engine itself is fast: a double-precision
+  interval pre-pass with a mean-value refinement decides most boxes before
+  Arb, constant folding drops tautological parameter definitions, and the
+  progressive frontier is split across cores.  The 1.4 M-pixel "Sum of 10"
+  example resolves 100 % in about one second.
 
 ### Screenshots
 
@@ -106,7 +114,10 @@ Build options:
   pointer, and *Reset view* returns to the example's own box.
 - **Display** — grid, axes, ticks, uncertain-pixel outlines, colour blending,
   function binding (see `docs/GRAMMAR.md`), GPU preview and background colour.
-- **Quality** — the resolved-area target for the live render.
+- **Quality** — the resolved-area target for the live render.  *Draft* and
+  *Normal* keep the 4 s interactive budget (the status then says `stopped:
+  timeout`); *High* and *Complete* have no time budget and run until the
+  target is reached or the view changes.
 - **File menu** — open/save `.gqjson`, import and export `.gqs`, export PNG,
   print, and the bundled examples.
 - **Shortcuts** — `Ctrl+N/O/S/E/P` for new/open/save/export/print, `+`/`-` to
@@ -186,6 +197,7 @@ re-exported; the TLV reader and writer live in `native/`.
 |---|---|
 | `core/parser.cpp` | lexer and parser for the relation grammar (`docs/GRAMMAR.md`) |
 | `core/eval.cpp` | interval/ball evaluator: arithmetic, elementary functions, three-valued comparison |
+| `core/eval_fast.cpp` | double-interval pre-pass with a mean-value refinement; falls back to Arb when it cannot prove a verdict |
 | `core/render.cpp` | adaptive quadtree renderer, progressive passes, stop reasons, statistics |
 | `core/gpu_preview.cpp` | Direct3D 11 preview path with a CPU fallback |
 | `core/png_writer.cpp` | dependency-free PNG writer |
@@ -211,7 +223,8 @@ The CTest suite runs two compiled tests (`tests/test_abi.c` and
 modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
 invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
 pixel, a timeout is respected, non-ASCII paths work, deep nesting and
-out-of-range literals are rejected), the polar viewport and classic `.gqs`
+out-of-range literals are rejected, and the fast interval path agrees with the
+Arb-only path pixel for pixel), the polar viewport and classic `.gqs`
 import/export.  The scripts need only the Python standard library.
 
 Run one by hand with:
@@ -269,7 +282,12 @@ the DLL build.
   `native/gqs_export.cpp`。
 - **导出与打印。** PNG 导出支持 `1x`–`4x` 超采样，每个像素的 alpha 是实测覆盖率；
   支持 A4/Letter 页面设置，以及供构建脚本使用的无窗口导出模式。
-- **快速预览。** Direct3D 11 预览路径保证交互流畅，最终细化和导出再交给精确引擎。
+- **快速预览。** Direct3D 11 预览路径保证交互流畅。它是点采样而不是证明：预览显示在画布上时，
+  状态栏会标明「approximate preview」，旁边的百分比始终是区间引擎的严格结果；第一帧严格结果
+  会替换预览，之后图像和百分比逐遍一起细化。导出始终只走精确引擎。
+  精确引擎本身也很快：双精度区间预判配合中值形式细化，在交给 Arb 之前就判掉大部分盒子；
+  常量折叠去掉恒真的参数定义；渐进前沿按核并行。140 万像素的 “Sum of 10” 示例约 1 秒
+  即可判定到 100%。
 
 ### 截图
 
@@ -328,7 +346,9 @@ ctest --test-dir build --output-on-failure
   *Reset view* 回到示例自带的视图。
 - **显示** —— 网格、坐标轴、刻度、不确定像素描边、混色、函数结合方式
   （见 `docs/GRAMMAR.md`）、GPU 预览与背景色。
-- **质量** —— 实时渲染的已判定面积目标。
+- **质量** —— 实时渲染的已判定面积目标。*Draft* 与 *Normal* 保留 4 秒交互预算
+  （超时后状态栏显示 `stopped: timeout`）；*High* 与 *Complete* 不设时间上限，
+  一直算到达到目标或视图被改变。
 - **文件菜单** —— 打开/保存 `.gqjson`、导入导出 `.gqs`、导出 PNG、打印、加载内置示例。
 - **快捷键** —— `Ctrl+N/O/S/E/P` 新建/打开/保存/导出/打印，`+` / `-` 缩放。
 
@@ -404,6 +424,7 @@ gqcli gpu-info
 |---|---|
 | `core/parser.cpp` | 关系语法的词法与语法分析（见 `docs/GRAMMAR.md`） |
 | `core/eval.cpp` | 区间/球求值：算术、初等函数、三值比较 |
+| `core/eval_fast.cpp` | 双精度区间预判 + 中值形式细化；判不了就回落到 Arb |
 | `core/render.cpp` | 自适应四叉树渲染、渐进分层、停止原因与统计 |
 | `core/gpu_preview.cpp` | Direct3D 11 预览路径（带 CPU 回退） |
 | `core/png_writer.cpp` | 无第三方依赖的 PNG 写出 |
@@ -427,8 +448,8 @@ ctest --test-dir build --output-on-failure
 CTest 包含两个编译测试（`tests/test_abi.c` 与 `tests/test_polar_zoom.cpp`）
 和八个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
 可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
-超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝）、极坐标视口，以及
-经典 `.gqs` 导入导出。脚本只用 Python 标准库。
+超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝，以及双精度快速路径与
+纯 Arb 路径逐像素一致）、极坐标视口，以及经典 `.gqs` 导入导出。脚本只用 Python 标准库。
 
 单独运行：
 
