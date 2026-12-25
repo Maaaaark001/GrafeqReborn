@@ -1,0 +1,303 @@
+#include "payload.h"
+
+#include "gq_c.h"
+#include "gpu_preview.h"
+#include "png_writer.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+void usage() {
+    std::cerr << "usage:\n"
+              << "  gqcli parse <relation>\n"
+              << "  gqcli render <relation> <out.png> [xmin xmax ymin ymax width height timeout_ms]\n"
+              << "  gqcli render-aa <relation> <out.png> [--range x0 x1 y0 y1] [--size w h]\n"
+              << "                   [--timeout ms] [--depth d] [--aa 1..4] [--alpha-raw file]\n"
+              << "  gqcli progress <relation> [xmin xmax ymin ymax width height target_percent]\n"
+              << "  gqcli gpu-preview <relation> <out.png> [xmin xmax ymin ymax width height]\n"
+              << "  gqcli gpu-info\n";
+}
+
+struct ProgressPrint {
+    int pass = 0;
+};
+
+int printProgress(const unsigned char *, int width, int height,
+                  const GqStats *stats, void *user) {
+    auto *ctx = static_cast<ProgressPrint *>(user);
+    ++ctx->pass;
+    const long long total = static_cast<long long>(width) * height;
+    const double coverage = total > 0
+        ? 100.0 * double(total - stats->pixels_uncertain) / double(total) : 100.0;
+    std::cout << "pass=" << ctx->pass << " coverage=" << coverage
+              << " true=" << stats->pixels_true
+              << " uncertain=" << stats->pixels_uncertain
+              << " complete=" << stats->complete
+              << " timed_out=" << stats->timed_out
+              << " evals=" << stats->eval_count
+              << " ms=" << stats->time_ms << "\n";
+    return 1;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    // Unpack the embedded FLINT runtime before the first delay-loaded call.
+    payload::prepare();
+    if (argc >= 2 && std::string(argv[1]) == "gpu-info") {
+        std::string info;
+        if (gq::gpuPreviewAvailable(&info))
+            std::cout << "gpu: " << info << "\n";
+        else
+            std::cout << "gpu unavailable: " << info << "\n";
+        return 0;
+    }
+    if (argc < 3) {
+        usage();
+        return 2;
+    }
+    const std::string command = argv[1];
+    const char *source = argv[2];
+    char errBuf[512] = {};
+    char typeBuf[64] = {};
+    if (!gq_parse(source, errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)))) {
+        std::cerr << "parse error: " << errBuf << "\n";
+        return 1;
+    }
+    if (command == "parse") {
+        std::cout << "ok type=" << typeBuf << "\n";
+        return 0;
+    }
+    if (command == "progress") {
+        double xmin = -10.0, xmax = 10.0, ymin = -10.0, ymax = 10.0;
+        int width = 320, height = 320;
+        double target = 99.9;
+        if (argc >= 10) {
+            try {
+                xmin = std::stod(argv[3]);
+                xmax = std::stod(argv[4]);
+                ymin = std::stod(argv[5]);
+                ymax = std::stod(argv[6]);
+                width = std::stoi(argv[7]);
+                height = std::stoi(argv[8]);
+                target = std::stod(argv[9]);
+            } catch (const std::exception &) {
+                std::cerr << "invalid progress option\n";
+                return 2;
+            }
+        } else if (argc != 3) {
+            std::cerr << "usage: gqcli progress <relation> [xmin xmax ymin ymax width height target_percent]\n";
+            return 2;
+        }
+        ProgressPrint ctx;
+        GqStats stats{};
+        if (!gq_render_progressive(source, xmin, xmax, ymin, ymax, width, height,
+                                   -1, target, printProgress, &ctx,
+                                   nullptr, 0, errBuf, int(sizeof(errBuf)),
+                                   typeBuf, int(sizeof(typeBuf)), &stats)) {
+            std::cerr << "render error: " << errBuf << "\n";
+            return 1;
+        }
+        std::cout << "ok type=" << typeBuf << " passes=" << ctx.pass << "\n";
+        return 0;
+    }
+    if (command == "gpu-preview") {
+        if (argc < 4) {
+            usage();
+            return 2;
+        }
+        gq::GpuPreviewOptions opts;
+        if (argc >= 10) {
+            try {
+                opts.xmin = std::stod(argv[4]);
+                opts.xmax = std::stod(argv[5]);
+                opts.ymin = std::stod(argv[6]);
+                opts.ymax = std::stod(argv[7]);
+                opts.width = std::stoi(argv[8]);
+                opts.height = std::stoi(argv[9]);
+            } catch (const std::exception &) {
+                std::cerr << "invalid gpu-preview option\n";
+                return 2;
+            }
+        } else if (argc != 4) {
+            std::cerr << "usage: gqcli gpu-preview <relation> <out.png> [xmin xmax ymin ymax width height]\n";
+            return 2;
+        }
+        gq::Relation rel;
+        gq::ParseError perr;
+        if (!gq::parseRelation(source, rel, perr)) {
+            std::cerr << "parse error at " << perr.pos << ": " << perr.message << "\n";
+            return 1;
+        }
+        gq::GpuPreviewResult res;
+        if (!gq::gpuPreview(rel, opts, res)) {
+            std::cerr << "gpu preview error: " << res.error << "\n";
+            return 1;
+        }
+        std::vector<unsigned char> rgba(size_t(res.width) * size_t(res.height) * 4, 255);
+        for (size_t i = 0; i < res.state.size(); ++i) {
+            const unsigned char s = res.state[i];
+            if (s == 1) {
+                rgba[i * 4] = 20; rgba[i * 4 + 1] = 30; rgba[i * 4 + 2] = 45;
+            } else if (s == 2) {
+                rgba[i * 4] = 90; rgba[i * 4 + 1] = 120; rgba[i * 4 + 2] = 160;
+            }
+        }
+        if (!gq_write_png(argv[3], rgba.data(), res.width, res.height)) {
+            std::cerr << "could not write PNG\n";
+            return 1;
+        }
+        std::cout << "ok gpu true=" << res.pixels_true
+                  << " uncertain=" << res.pixels_uncertain
+                  << " compile_ms=" << res.compile_ms
+                  << " total_ms=" << res.total_ms
+                  << " device=" << res.device << "\n";
+        return 0;
+    }
+    if ((command != "render" && command != "render-aa") || argc < 4) {
+        usage();
+        return 2;
+    }
+    // The export path: supersampled, no preview dithering, no time limit
+    // unless asked for.  Reports exactly how exact the result is.
+    if (command == "render-aa") {
+        if (argc < 4) {
+            usage();
+            return 2;
+        }
+        double xmin = -10.0, xmax = 10.0, ymin = -10.0, ymax = 10.0;
+        int width = 1600, height = 1200, timeoutMs = -1, depth = 16, aa = 2;
+        std::string alphaRaw;
+        for (int i = 4; i < argc; ++i) {
+            const std::string opt = argv[i];
+            try {
+                if (opt == "--range" && i + 4 < argc) {
+                    xmin = std::stod(argv[++i]);
+                    xmax = std::stod(argv[++i]);
+                    ymin = std::stod(argv[++i]);
+                    ymax = std::stod(argv[++i]);
+                } else if (opt == "--size" && i + 2 < argc) {
+                    width = std::stoi(argv[++i]);
+                    height = std::stoi(argv[++i]);
+                } else if (opt == "--timeout" && i + 1 < argc) {
+                    timeoutMs = std::stoi(argv[++i]);
+                } else if (opt == "--depth" && i + 1 < argc) {
+                    depth = std::stoi(argv[++i]);
+                } else if (opt == "--aa" && i + 1 < argc) {
+                    aa = std::stoi(argv[++i]);
+                } else if (opt == "--alpha-raw" && i + 1 < argc) {
+                    alphaRaw = argv[++i];
+                } else {
+                    std::cerr << "unknown render-aa option: " << opt << "\n";
+                    return 2;
+                }
+            } catch (const std::exception &) {
+                std::cerr << "invalid numeric render-aa option\n";
+                return 2;
+            }
+        }
+        if (width < 1 || height < 1 || width > 8192 || height > 8192) {
+            std::cerr << "size must be 1..8192\n";
+            return 2;
+        }
+        std::vector<unsigned char> rgba(size_t(width) * size_t(height) * 4, 0);
+        GqStats stats{};
+        if (!gq_render_ex(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
+                          depth, aa, rgba.data(), int(rgba.size()),
+                          errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)),
+                          &stats)) {
+            std::cerr << "render error: " << errBuf << "\n";
+            return 1;
+        }
+        // Ink coverage on white: the alpha channel is the measured fraction of
+        // the pixel that is inside the relation.
+        std::vector<unsigned char> out(size_t(width) * size_t(height) * 4, 255);
+        for (size_t i = 0; i < rgba.size(); i += 4) {
+            const unsigned char ink = static_cast<unsigned char>(255 - rgba[i + 3]);
+            out[i] = ink;
+            out[i + 1] = ink;
+            out[i + 2] = ink;
+        }
+        if (!gq_write_png(argv[3], out.data(), width, height)) {
+            std::cerr << "could not write PNG\n";
+            return 1;
+        }
+        if (!alphaRaw.empty()) {
+            std::vector<unsigned char> alpha(size_t(width) * size_t(height));
+            for (size_t i = 0, p = 0; i < rgba.size(); i += 4, ++p)
+                alpha[p] = rgba[i + 3];
+            FILE *f = std::fopen(alphaRaw.c_str(), "wb");
+            if (!f) {
+                std::cerr << "could not open alpha dump\n";
+                return 1;
+            }
+            std::fwrite(alpha.data(), 1, alpha.size(), f);
+            std::fclose(f);
+        }
+        std::cout << "ok type=" << typeBuf << " aa=" << stats.antialias
+                  << " depth=" << stats.max_depth_reached
+                  << " true=" << stats.pixels_true
+                  << " partial=" << stats.pixels_partial
+                  << " uncertain=" << stats.pixels_uncertain
+                  << " stop=" << gq_stop_reason_name(stats.stop_reason)
+                  << " complete=" << stats.complete
+                  << " timed_out=" << stats.timed_out
+                  << " evals=" << stats.eval_count
+                  << " ms=" << stats.time_ms << "\n";
+        return 0;
+    }
+
+    if (command == "render") {
+        double xmin = -10.0, xmax = 10.0, ymin = -10.0, ymax = 10.0;
+        int width = 640, height = 640, timeoutMs = 4000;
+        if (argc >= 11) {
+            try {
+                xmin = std::stod(argv[4]);
+                xmax = std::stod(argv[5]);
+                ymin = std::stod(argv[6]);
+                ymax = std::stod(argv[7]);
+                width = std::stoi(argv[8]);
+                height = std::stoi(argv[9]);
+                timeoutMs = std::stoi(argv[10]);
+            } catch (const std::exception &) {
+                std::cerr << "invalid numeric render option\n";
+                return 2;
+            }
+        }
+        std::vector<unsigned char> mask(size_t(width) * size_t(height) * 4, 0);
+        GqStats stats{};
+        if (!gq_render(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
+                       mask.data(), int(mask.size()),
+                       errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)), &stats)) {
+            std::cerr << "render error: " << errBuf << "\n";
+            return 1;
+        }
+        std::vector<unsigned char> rgba(size_t(width) * size_t(height) * 4, 255);
+        for (size_t i = 0; i < mask.size(); i += 4) {
+            const unsigned char a = mask[i + 3];
+            if (a == 255) {
+                rgba[i] = 20; rgba[i + 1] = 30; rgba[i + 2] = 45;
+            } else if (a == 105) {
+                rgba[i] = 90; rgba[i + 1] = 120; rgba[i + 2] = 160;
+            } else {
+                rgba[i] = 255; rgba[i + 1] = 255; rgba[i + 2] = 255;
+            }
+        }
+        if (!gq_write_png(argv[3], rgba.data(), width, height)) {
+            std::cerr << "could not write PNG\n";
+            return 1;
+        }
+        std::cout << "ok type=" << typeBuf << " true=" << stats.pixels_true
+                  << " uncertain=" << stats.pixels_uncertain
+                  << " complete=" << stats.complete
+                  << " timed_out=" << stats.timed_out
+                  << " evals=" << stats.eval_count
+                  << " ms=" << stats.time_ms << "\n";
+        return 0;
+    }
+}

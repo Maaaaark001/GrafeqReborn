@@ -1,0 +1,150 @@
+#ifndef GQ_C_H
+#define GQ_C_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct GqStats {
+    int pixels_true;
+    int pixels_uncertain;
+    int pixels_complete;
+    int pixels_partial;   /* antialiased edge pixels: 0 < coverage < 1 */
+    int complete;
+    int timed_out;
+    int stop_reason;      /* GqStopReason: why refinement stopped */
+    int max_depth_reached;/* deepest quadtree level actually used */
+    int antialias;        /* supersampling factor that was applied */
+    unsigned long long eval_count;
+    double time_ms;
+} GqStats;
+
+/* Why refinement stopped.  A render that reports pixels_uncertain > 0 can
+   stop for very different reasons, and the difference matters to a user:
+   GQ_STOP_LEAF_LIMIT means the leftovers are pixels that genuinely straddle
+   a boundary (a curve passing through them), while GQ_STOP_TIMEOUT or
+   GQ_STOP_DEPTH_CAP mean the renderer simply ran out of budget and a finer
+   pass would still help. */
+enum GqStopReason {
+    GQ_STOP_UNKNOWN = 0,
+    GQ_STOP_TARGET_REACHED,
+    GQ_STOP_FRONTIER_EXHAUSTED,
+    GQ_STOP_LEAF_LIMIT,
+    GQ_STOP_DEPTH_CAP,
+    GQ_STOP_TIMEOUT,
+    GQ_STOP_CANCELLED,
+};
+const char *gq_stop_reason_name(int reason);
+
+/* Progressive callback.  rgba has the same format as gq_render.  Return 0 to
+   cancel refinement; return nonzero to continue. */
+typedef int (*GqProgressCallback)(const unsigned char *rgba,
+                                  int width, int height,
+                                  const GqStats *stats, void *user);
+/* Cooperative cancellation callback for progressive rendering; return
+   nonzero when the caller no longer needs this render. */
+typedef int (*GqCancelCallback)(void *user);
+
+/* Parse a relation. Returns 1 on success, 0 on failure.  The type string is
+   "implicit", "explicit_x", or "explicit_y". */
+int gq_parse(const char *relation,
+             char *errbuf, int errbuf_size,
+             char *typebuf, int typebuf_size);
+
+/* Select function-application binding: 0 = compatibility (sin(x)^2 = sin(x^2)),
+   1 = normal mathematics ((sin x)^2).  Affects subsequent parses. */
+void gq_set_binding_mode(int normal);
+int gq_get_binding_mode(void);
+
+/* Parse and render.  rgba_out must hold width*height*4 bytes.  RGB is zero
+   and alpha is 0 (false), 105 (undecided), or 255 (true). */
+int gq_render(const char *relation,
+              double xmin, double xmax, double ymin, double ymax,
+              int width, int height, int timeout_ms,
+              unsigned char *rgba_out, int rgba_size,
+              char *errbuf, int errbuf_size,
+              char *typebuf, int typebuf_size,
+              GqStats *stats);
+
+/* Same as gq_render, but with an explicit refinement depth (precision).
+   max_depth <= 0 keeps the default of 16; deeper refinement resolves finer
+   structure at the cost of more interval evaluations. */
+int gq_render_depth(const char *relation,
+                    double xmin, double xmax, double ymin, double ymax,
+                    int width, int height, int timeout_ms, int max_depth,
+                    unsigned char *rgba_out, int rgba_size,
+                    char *errbuf, int errbuf_size,
+                    char *typebuf, int typebuf_size,
+                    GqStats *stats);
+
+/* Same as gq_render_depth, plus supersampling: antialias 1 = one sample per
+   output pixel, 2..4 = render at width*antialias and box filter down, so an
+   edge pixel carries a measured coverage fraction (alpha) instead of a
+   binary verdict.  This is the export path: exact colour, no preview
+   dithering of undecided pixels. */
+int gq_render_ex(const char *relation,
+                 double xmin, double xmax, double ymin, double ymax,
+                 int width, int height, int timeout_ms, int max_depth,
+                 int antialias,
+                 unsigned char *rgba_out, int rgba_size,
+                 char *errbuf, int errbuf_size,
+                 char *typebuf, int typebuf_size,
+                 GqStats *stats);
+
+/* Progressive render: the callback receives a complete full-canvas image
+   after every refinement pass (coarse mosaic first, then finer).  Rendering
+   stops when target_percent of pixels are resolved or no further refinement
+   is possible.  timeout_ms < 0 means no time limit.  Export should use
+   gq_render() instead, so the final file is rendered in one pass. */
+int gq_render_progressive(const char *relation,
+                          double xmin, double xmax, double ymin, double ymax,
+                          int width, int height, int timeout_ms,
+                          double target_percent,
+                          GqProgressCallback callback, void *user,
+                          unsigned char *rgba_out, int rgba_size,
+                          char *errbuf, int errbuf_size,
+                          char *typebuf, int typebuf_size,
+                          GqStats *stats);
+
+/* Same as gq_render_progressive, but polls cancel_cb during refinement so
+   GUI jobs abandoned by a view change stop promptly. */
+int gq_render_progressive_cancel(const char *relation,
+                                 double xmin, double xmax,
+                                 double ymin, double ymax,
+                                 int width, int height, int timeout_ms,
+                                 double target_percent,
+                                 GqProgressCallback callback, void *user,
+                                 GqCancelCallback cancel_cb,
+                                 void *cancel_user,
+                                 unsigned char *rgba_out, int rgba_size,
+                                 char *errbuf, int errbuf_size,
+                                 char *typebuf, int typebuf_size,
+                                 GqStats *stats);
+
+/* Non-rigorous Direct3D 11 preview mask: state_out is width*height bytes,
+   0=false, 1=true, 2=uncertain.  Intended for immediate preview only; never
+   use for export or validation. */
+typedef struct GqGpuPreviewStats {
+    int width;
+    int height;
+    int pixels_true;
+    int pixels_uncertain;
+    double compile_ms;
+    double total_ms;
+    char device[160];
+} GqGpuPreviewStats;
+
+int gq_gpu_preview(const char *relation,
+                   double xmin, double xmax, double ymin, double ymax,
+                   int width, int height,
+                   unsigned char *state_out, int state_size,
+                   char *errbuf, int errbuf_size,
+                   GqGpuPreviewStats *stats);
+
+const char *gq_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

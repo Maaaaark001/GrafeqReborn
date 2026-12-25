@@ -1,0 +1,1790 @@
+#include "gq.hpp"
+
+#include <flint/arf.h>
+#include <flint/fmpq.h>
+#include <flint/fmpz.h>
+
+#include <algorithm>
+#include <unordered_map>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <vector>
+
+namespace gq {
+
+Eval::Eval() {
+    arb_init(v);
+    arb_zero(v);
+    dom = Domain::Full;
+}
+
+Eval::~Eval() {
+    arb_clear(v);
+}
+
+Eval::Eval(const Eval &other) {
+    arb_init(v);
+    arb_set(v, other.v);
+    dom = other.dom;
+}
+
+Eval::Eval(Eval &&other) noexcept {
+    arb_init(v);
+    arb_swap(v, other.v);
+    dom = other.dom;
+}
+
+Eval &Eval::operator=(const Eval &other) {
+    if (this != &other) {
+        arb_set(v, other.v);
+        dom = other.dom;
+    }
+    return *this;
+}
+
+Eval &Eval::operator=(Eval &&other) noexcept {
+    if (this != &other) {
+        arb_swap(v, other.v);
+        dom = other.dom;
+    }
+    return *this;
+}
+
+double arbMidDouble(const arb_t x) {
+    return arf_get_d(arb_midref(x), ARF_RND_NEAR);
+}
+
+void arbBounds(const arb_t x, double *lo, double *hi) {
+    arf_t a, b;
+    arf_init(a);
+    arf_init(b);
+    arb_get_lbound_arf(a, x, kPrec);
+    arb_get_ubound_arf(b, x, kPrec);
+    if (lo) *lo = arf_get_d(a, ARF_RND_FLOOR);
+    if (hi) *hi = arf_get_d(b, ARF_RND_CEIL);
+    arf_clear(a);
+    arf_clear(b);
+}
+
+namespace {
+
+Eval makeEmpty() {
+    Eval e;
+    e.dom = Domain::Empty;
+    arb_zero(e.v);
+    return e;
+}
+
+Eval makePartial() {
+    Eval e;
+    e.dom = Domain::Partial;
+    arb_zero(e.v);
+    return e;
+}
+
+void setInterval(Eval &e, double lo, double hi) {
+    if (!(lo <= hi)) {
+        e.dom = Domain::Empty;
+        arb_zero(e.v);
+        return;
+    }
+    arb_set_d(e.v, lo);
+    if (lo != hi) {
+        arb_t b;
+        arb_init(b);
+        arb_set_d(b, hi);
+        arb_union(e.v, e.v, b, kPrec);
+        arb_clear(b);
+    }
+    e.dom = Domain::Full;
+}
+
+Domain combineDomain(Domain a, Domain b) {
+    if (a == Domain::Empty || b == Domain::Empty)
+        return Domain::Empty;
+    if (a == Domain::Partial || b == Domain::Partial)
+        return Domain::Partial;
+    return Domain::Full;
+}
+
+Eval evalOrderStatistic(const Expr &e, const Box &box, bool largest) {
+    if (e.args.size() < 2)
+        return makePartial();
+    Eval order = evalArith(*e.args[0], box);
+    if (order.dom == Domain::Empty)
+        return makeEmpty();
+    if (order.dom != Domain::Full)
+        return makePartial();
+    const int n = int(e.args.size()) - 1;
+    if (n < 1)
+        return makePartial();
+    fmpz_t orderZ;
+    fmpz_init(orderZ);
+    if (!arb_get_unique_fmpz(orderZ, order.v)) {
+        // min_x/max_x are defined only when x is an integer in 1..n.
+        arb_t lo, hi;
+        arb_init(lo);
+        arb_init(hi);
+        arb_set_si(lo, 1);
+        arb_set_si(hi, n);
+        double orderLo = 0.0, orderHi = 0.0;
+        arbBounds(order.v, &orderLo, &orderHi);
+        bool outside = arb_lt(order.v, lo) || arb_gt(order.v, hi);
+        if (!outside && std::isfinite(orderLo) && std::isfinite(orderHi) &&
+            std::floor(orderLo) == std::floor(orderHi) &&
+            orderLo != std::floor(orderLo)) {
+            // The whole order interval is strictly between two integers:
+            // the function is undefined everywhere in this box.
+            outside = true;
+        }
+        arb_clear(lo);
+        arb_clear(hi);
+        fmpz_clear(orderZ);
+        return outside ? makeEmpty() : makePartial();
+    }
+    const slong orderInt = fmpz_get_si(orderZ);
+    fmpz_clear(orderZ);
+    if (orderInt < 1 || orderInt > n)
+        return makeEmpty();
+    const int idx = largest ? (n + 1 - int(orderInt)) : int(orderInt);
+
+    std::vector<double> lowers, uppers;
+    lowers.reserve(std::size_t(n));
+    uppers.reserve(std::size_t(n));
+    Domain dom = Domain::Full;
+    for (std::size_t i = 1; i < e.args.size(); ++i) {
+        Eval v = evalArith(*e.args[i], box);
+        if (v.dom == Domain::Empty)
+            return makeEmpty();
+        dom = combineDomain(dom, v.dom);
+        double lo = 0.0, hi = 0.0;
+        arbBounds(v.v, &lo, &hi);
+        if (!std::isfinite(lo) || !std::isfinite(hi))
+            return makePartial();
+        lowers.push_back(lo);
+        uppers.push_back(hi);
+    }
+    std::sort(lowers.begin(), lowers.end());
+    std::sort(uppers.begin(), uppers.end());
+    Eval out;
+    setInterval(out, lowers[std::size_t(idx - 1)], uppers[std::size_t(idx - 1)]);
+    out.dom = combineDomain(dom, out.dom);
+    return out;
+}
+
+bool isIntegerNumber(const Expr &e, double *value) {
+    if (e.kind != NodeKind::Number)
+        return false;
+    if (!std::isfinite(e.number) || std::floor(e.number) != e.number)
+        return false;
+    if (std::abs(e.number) > 1e9)
+        return false;
+    if (value)
+        *value = e.number;
+    return true;
+}
+
+// Arb stores balls (centre +/- radius), so an even power of an interval that
+// crosses zero comes back as a ball around zero with a negative lower bound
+// (for example [-3,3]^2 -> 0 +/- 9).  That loses the fact that x^2 >= 0 and
+// leaves expressions such as a canopy circle straddling a mod() jump
+// unresolved along the whole vertical column.  Compute integer powers from
+// the interval endpoints instead, widening the double endpoints outward so
+// the resulting interval remains a superset of the true range.
+void powIntegerInterval(arb_t out, const arb_t a, unsigned long n) {
+    if (n == 0) {
+        arb_set_ui(out, 1);
+        return;
+    }
+    if (arb_is_exact(a)) {
+        arb_pow_ui(out, a, n, kPrec);
+        return;
+    }
+    arf_t loArf, hiArf;
+    arf_init(loArf);
+    arf_init(hiArf);
+    arb_get_lbound_arf(loArf, a, kPrec);
+    arb_get_ubound_arf(hiArf, a, kPrec);
+    const double dlo = arf_get_d(loArf, ARF_RND_FLOOR);
+    const double dhi = arf_get_d(hiArf, ARF_RND_CEIL);
+    arf_clear(loArf);
+    arf_clear(hiArf);
+    auto down = [](double v) {
+        for (int i = 0; i < 8; ++i)
+            v = std::nextafter(v, -std::numeric_limits<double>::infinity());
+        return v;
+    };
+    auto up = [](double v) {
+        for (int i = 0; i < 8; ++i)
+            v = std::nextafter(v, std::numeric_limits<double>::infinity());
+        return v;
+    };
+    double lo = 0.0, hi = 0.0;
+    if ((n & 1u) == 0 && dlo <= 0.0 && dhi >= 0.0) {
+        lo = 0.0;
+        hi = up(std::pow(std::max(std::fabs(dlo), std::fabs(dhi)),
+                         static_cast<double>(n)));
+    } else if ((n & 1u) == 0) {
+        const double a1 = std::fabs(dlo);
+        const double a2 = std::fabs(dhi);
+        lo = down(std::pow(std::min(a1, a2), static_cast<double>(n)));
+        hi = up(std::pow(std::max(a1, a2), static_cast<double>(n)));
+    } else {
+        lo = down(std::pow(dlo, static_cast<double>(n)));
+        hi = up(std::pow(dhi, static_cast<double>(n)));
+    }
+    if (!std::isfinite(lo) || !std::isfinite(hi)) {
+        arb_pow_ui(out, a, n, kPrec);
+        return;
+    }
+    arb_set_d(out, lo);
+    if (hi != lo) {
+        arb_t top;
+        arb_init(top);
+        arb_set_d(top, hi);
+        arb_union(out, out, top, kPrec);
+        arb_clear(top);
+    }
+}
+
+// True when the interval holds at least one integer.  The double hull of an
+// arb interval is a superset, so an over-report only costs conservatism.
+bool intervalHoldsInteger(const arb_t x) {
+    double lo = 0.0, hi = 0.0;
+    arbBounds(x, &lo, &hi);
+    if (!std::isfinite(lo) || !std::isfinite(hi))
+        return true;
+    return std::ceil(lo) <= std::floor(hi);
+}
+
+Eval evalPower(const Expr &baseExpr, const Expr &expExpr, const Box &box) {
+    Eval base = evalArith(baseExpr, box);
+    if (base.dom == Domain::Empty)
+        return makeEmpty();
+
+    double expValue = 0.0;
+    if (isIntegerNumber(expExpr, &expValue)) {
+        Eval out;
+        out.dom = base.dom;
+        if (expValue == 0.0) {
+            arb_set_si(out.v, 1);
+            return out;
+        }
+        const unsigned long n = (unsigned long)std::llround(std::abs(expValue));
+        if (expValue > 0.0) {
+            powIntegerInterval(out.v, base.v, n);
+            if (!arb_is_finite(out.v))
+                out.dom = Domain::Partial;
+            return out;
+        }
+        if (arb_contains_zero(base.v)) {
+            if (arb_is_zero(base.v))
+                return makeEmpty();
+            return makePartial();
+        }
+        powIntegerInterval(out.v, base.v, n);
+        arb_inv(out.v, out.v, kPrec);
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
+        return out;
+    }
+
+    Eval exp = evalArith(expExpr, box);
+    if (exp.dom == Domain::Empty)
+        return makeEmpty();
+    if (base.dom != Domain::Full || exp.dom != Domain::Full)
+        return makePartial();
+
+    // Real powers with a non-integer exponent need a positive base.
+    if (arb_is_positive(base.v)) {
+        Eval out;
+        arb_pow(out.v, base.v, exp.v, kPrec);
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
+        return out;
+    }
+    if (arb_is_zero(base.v)) {
+        if (arb_is_positive(exp.v)) {
+            Eval out;
+            arb_zero(out.v);
+            return out;
+        }
+        return makePartial();
+    }
+    if (arb_is_negative(base.v)) {
+        // A negative base has no real power except at isolated rational
+        // exponents with an odd denominator, a set of measure zero.  A thin
+        // uncertain band along y = +-|b|^x is left and the rest of the plane
+        // is decided false, so a pixel stays uncertain only when an integer
+        // exponent can occur inside it.
+        if (intervalHoldsInteger(exp.v))
+            return makePartial();
+        return makeEmpty();
+    }
+    return makePartial();
+}
+
+Eval evalDomainUnary(const Expr &e, const Box &box, NodeKind kind) {
+    Eval x = evalArith(*e.args[0], box);
+    if (x.dom == Domain::Empty)
+        return makeEmpty();
+    if (x.dom == Domain::Partial)
+        return makePartial();
+
+    Eval out;
+    switch (kind) {
+    case NodeKind::Sqrt:
+        if (arb_is_negative(x.v))
+            return makeEmpty();
+        if (!arb_is_nonnegative(x.v))
+            return makePartial();
+        arb_sqrt(out.v, x.v, kPrec);
+        break;
+    case NodeKind::Log:
+    case NodeKind::Log10:
+        if (arb_is_nonpositive(x.v))
+            return makeEmpty();
+        if (!arb_is_positive(x.v))
+            return makePartial();
+        if (kind == NodeKind::Log10)
+            arb_log_base_ui(out.v, x.v, 10, kPrec);
+        else
+            arb_log(out.v, x.v, kPrec);
+        break;
+    case NodeKind::Asin:
+    case NodeKind::Acos: {
+        double lo = 0.0, hi = 0.0;
+        arbBounds(x.v, &lo, &hi);
+        if (hi < -1.0 || lo > 1.0)
+            return makeEmpty();
+        if (lo < -1.0 || hi > 1.0)
+            return makePartial();
+        if (kind == NodeKind::Asin)
+            arb_asin(out.v, x.v, kPrec);
+        else
+            arb_acos(out.v, x.v, kPrec);
+        break;
+    }
+    case NodeKind::Acosh: {
+        double lo = 0.0, hi = 0.0;
+        arbBounds(x.v, &lo, &hi);
+        if (hi < 1.0)
+            return makeEmpty();
+        if (lo < 1.0)
+            return makePartial();
+        arb_acosh(out.v, x.v, kPrec);
+        break;
+    }
+    case NodeKind::Atanh: {
+        double lo = 0.0, hi = 0.0;
+        arbBounds(x.v, &lo, &hi);
+        if (hi <= -1.0 || lo >= 1.0)
+            return makeEmpty();
+        if (lo <= -1.0 || hi >= 1.0)
+            return makePartial();
+        arb_atanh(out.v, x.v, kPrec);
+        break;
+    }
+    default:
+        break;
+    }
+    if (!arb_is_finite(out.v))
+        out.dom = Domain::Partial;
+    return out;
+}
+
+} // namespace
+
+namespace {
+std::vector<long long> divisorsOf(long long k);
+double maxPossibleRealGcd(double aLo, double aHi, long long k,
+                          const std::vector<long long> &divs);
+} // namespace
+
+namespace {
+
+// Per-box cache for shared subtrees.  The parser substitutes a parameter
+// definition at every use, so after hash-consing a node such as
+// `mod(x,0.8)+0.1` is reached seven times in one piecewise chain.
+// The parser numbers those nodes (`Expr::shareId`) and the evaluator keeps
+// one value per slot, valid for the box of the current top-level call.
+thread_local int gEvalDepth = 0;
+thread_local std::vector<Eval> gSlotValues;
+thread_local std::vector<unsigned> gSlotGeneration;
+thread_local unsigned gGeneration = 1;
+
+struct EvalDepthGuard {
+    EvalDepthGuard() { ++gEvalDepth; }
+    ~EvalDepthGuard() { --gEvalDepth; }
+};
+
+} // namespace
+
+// floor(y)! hands Gamma an interval of whole integers, so Gamma is only ever
+// evaluated at those integers and the image is the hull of their factorials.
+// Factorial is non-decreasing from k = 1, so two exact fmpz values give a
+// tight and sound hull; without this Arb's general gamma walks the interval
+// and every box that straddles an integer pays for it, which dominated
+// piecewise-factorial relations.
+static bool factorialHull(const arb_t in, arb_t out) {
+    arb_t lo, hi;
+    arb_init(lo);
+    arb_init(hi);
+    arb_floor(lo, in, kPrec);
+    arb_ceil(hi, in, kPrec);
+    fmpz_t p, q, span;
+    fmpz_init(p);
+    fmpz_init(q);
+    fmpz_init(span);
+    bool ok = false;
+    if (arb_get_unique_fmpz(p, lo) && arb_get_unique_fmpz(q, hi)) {
+        fmpz_sub(span, q, p);
+        if (fmpz_cmp_ui(p, 1) >= 0 && fmpz_cmp_ui(q, 1001) <= 0 &&
+            fmpz_sgn(span) >= 0 && fmpz_cmp_ui(span, 64) <= 0) {
+            fmpz_t a, b, v;
+            fmpz_init(a);
+            fmpz_init(b);
+            fmpz_init(v);
+            fmpz_sub_ui(a, p, 1);
+            fmpz_sub_ui(b, q, 1);
+            arb_t bl, bh;
+            arb_init(bl);
+            arb_init(bh);
+            fmpz_fac_ui(v, fmpz_get_ui(a));
+            arb_set_fmpz(bl, v);
+            fmpz_fac_ui(v, fmpz_get_ui(b));
+            arb_set_fmpz(bh, v);
+            arb_union(out, bl, bh, kPrec);
+            arb_clear(bl);
+            arb_clear(bh);
+            fmpz_clear(a);
+            fmpz_clear(b);
+            fmpz_clear(v);
+            ok = true;
+        }
+    }
+    fmpz_clear(p);
+    fmpz_clear(q);
+    fmpz_clear(span);
+    arb_clear(lo);
+    arb_clear(hi);
+    return ok;
+}
+
+static Eval evalArithImpl(const Expr &e, const Box &box);
+
+Eval evalArith(const Expr &e, const Box &box) {
+    if (gEvalDepth == 0) {
+        // A new box: every cached value is stale.
+        if (++gGeneration == 0) {
+            std::fill(gSlotGeneration.begin(), gSlotGeneration.end(), 0);
+            gGeneration = 1;
+        }
+    }
+    const int slot = e.shareId;
+    if (slot >= 0) {
+        const size_t s = size_t(slot);
+        if (s >= gSlotValues.size()) {
+            gSlotValues.resize(s + 1);
+            gSlotGeneration.resize(s + 1, 0);
+        }
+        if (gSlotGeneration[s] == gGeneration)
+            return gSlotValues[s];
+    }
+    Eval value;
+    {
+        EvalDepthGuard guard;
+        value = evalArithImpl(e, box);
+    }
+    if (slot >= 0) {
+        const size_t s = size_t(slot);
+        gSlotValues[s] = value;
+        gSlotGeneration[s] = gGeneration;
+    }
+    return value;
+}
+
+static Eval evalArithImpl(const Expr &e, const Box &box) {
+    switch (e.kind) {
+    case NodeKind::Number: {
+        Eval out;
+        arb_set_d(out.v, e.number);
+        return out;
+    }
+    case NodeKind::Pi: {
+        Eval out;
+        arb_const_pi(out.v, kPrec);
+        return out;
+    }
+    case NodeKind::E: {
+        Eval out;
+        arb_const_e(out.v, kPrec);
+        return out;
+    }
+    case NodeKind::Var: {
+        Eval out;
+        if (e.var == Var::X) {
+            setInterval(out, box.x0, box.x1);
+            return out;
+        }
+        if (e.var == Var::Y) {
+            setInterval(out, box.y0, box.y1);
+            return out;
+        }
+        if (e.var == Var::R) {
+            Eval x, y;
+            setInterval(x, box.x0, box.x1);
+            setInterval(y, box.y0, box.y1);
+            arb_hypot(out.v, x.v, y.v, kPrec);
+            return out;
+        }
+        // theta = atan2(y, x). Be conservative around the origin and the
+        // negative x-axis branch cut.  For boxes that cross the negative
+        // x-axis (but not the origin) use an interval around pi, which is the
+        // same angle modulo 2*pi and avoids leaving a spurious uncertain line
+        // on the branch cut.
+        Eval x, y;
+        setInterval(x, box.x0, box.x1);
+        setInterval(y, box.y0, box.y1);
+        const bool origin = (box.x0 <= 0.0 && box.x1 >= 0.0 &&
+                             box.y0 <= 0.0 && box.y1 >= 0.0);
+        if (origin) {
+            arb_zero(out.v);
+            out.dom = Domain::Partial;
+            return out;
+        }
+        if (box.x1 < 0.0 && box.y0 <= 0.0 && box.y1 >= 0.0) {
+            const double maxAbsY = std::max(std::abs(box.y0), std::abs(box.y1));
+            const double minAbsX = -box.x1;
+            const double d = std::atan2(maxAbsY, minAbsX);
+            const double pi = std::acos(-1.0);
+            setInterval(out, pi - d, pi + d);
+            return out;
+        }
+        if (box.x0 == 0.0 && box.x1 == 0.0) {
+            // On the positive/negative y-axis Arb's atan2 tends to return a
+            // wide interval around the branch cut; the angle is exactly
+            // +/-pi/2 there, which matters for theta=constant pixel tests.
+            if (box.y0 > 0.0 && box.y1 > 0.0) {
+                arb_const_pi(out.v, kPrec);
+                arb_t two;
+                arb_init(two);
+                arb_set_d(two, 2.0);
+                arb_div(out.v, out.v, two, kPrec);
+                arb_clear(two);
+                return out;
+            }
+            if (box.y0 < 0.0 && box.y1 < 0.0) {
+                arb_const_pi(out.v, kPrec);
+                arb_t two;
+                arb_init(two);
+                arb_set_d(two, 2.0);
+                arb_div(out.v, out.v, two, kPrec);
+                arb_clear(two);
+                arb_neg(out.v, out.v);
+                return out;
+            }
+        }
+        arb_atan2(out.v, y.v, x.v, kPrec);
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
+        return out;
+    }
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Div: {
+        Eval a = evalArith(*e.args[0], box);
+        Eval b = evalArith(*e.args[1], box);
+        if (a.dom == Domain::Empty || b.dom == Domain::Empty)
+            return makeEmpty();
+        // Partial-domain evaluations carry a placeholder zero in v, not a
+        // meaningful interval.  Never feed that placeholder into arithmetic
+        // or a zero test: return a partial evaluation instead.
+        if (a.dom != Domain::Full || b.dom != Domain::Full)
+            return makePartial();
+        Eval out;
+        out.dom = combineDomain(a.dom, b.dom);
+        if (e.kind == NodeKind::Add) {
+            arb_add(out.v, a.v, b.v, kPrec);
+        } else if (e.kind == NodeKind::Sub) {
+            arb_sub(out.v, a.v, b.v, kPrec);
+        } else if (e.kind == NodeKind::Mul) {
+            arb_mul(out.v, a.v, b.v, kPrec);
+        } else {
+            if (arb_contains_zero(b.v)) {
+                if (arb_is_zero(b.v))
+                    return makeEmpty();
+                return makePartial();
+            }
+            arb_div(out.v, a.v, b.v, kPrec);
+        }
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
+        return out;
+    }
+    case NodeKind::Pow:
+        return evalPower(*e.args[0], *e.args[1], box);
+    case NodeKind::Neg: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty)
+            return makeEmpty();
+        Eval out;
+        out.dom = a.dom;
+        arb_neg(out.v, a.v);
+        return out;
+    }
+    case NodeKind::Abs: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty)
+            return makeEmpty();
+        Eval out;
+        out.dom = a.dom;
+        arb_abs(out.v, a.v);
+        return out;
+    }
+    case NodeKind::Sqrt:
+    case NodeKind::Log:
+    case NodeKind::Log10:
+    case NodeKind::Asin:
+    case NodeKind::Acos:
+    case NodeKind::Acosh:
+    case NodeKind::Atanh:
+        return evalDomainUnary(e, box, e.kind);
+    case NodeKind::Exp: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        Eval out; out.dom = a.dom; arb_exp(out.v, a.v, kPrec); return out;
+    }
+    case NodeKind::Sin:
+    case NodeKind::Cos:
+    case NodeKind::Tan:
+    case NodeKind::Cot:
+    case NodeKind::Sec:
+    case NodeKind::Csc: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        Eval out;
+        out.dom = a.dom;
+        switch (e.kind) {
+        case NodeKind::Sin: arb_sin(out.v, a.v, kPrec); break;
+        case NodeKind::Cos: arb_cos(out.v, a.v, kPrec); break;
+        case NodeKind::Tan: arb_tan(out.v, a.v, kPrec); break;
+        case NodeKind::Cot: arb_cot(out.v, a.v, kPrec); break;
+        case NodeKind::Sec: arb_sec(out.v, a.v, kPrec); break;
+        case NodeKind::Csc: arb_csc(out.v, a.v, kPrec); break;
+        default: break;
+        }
+        if (!arb_is_finite(out.v)) {
+            if (box.x0 == box.x1 && box.y0 == box.y1)
+                return makeEmpty();
+            return makePartial();
+        }
+        return out;
+    }
+    case NodeKind::SinQ:
+    case NodeKind::CosQ:
+    case NodeKind::SinD:
+    case NodeKind::CosD: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty)
+            return makeEmpty();
+        arb_t s, c, as, ac, den;
+        arb_init(s);
+        arb_init(c);
+        arb_init(as);
+        arb_init(ac);
+        arb_init(den);
+        arb_sin(s, a.v, kPrec);
+        arb_cos(c, a.v, kPrec);
+        arb_abs(as, s);
+        arb_abs(ac, c);
+        if (e.kind == NodeKind::SinQ || e.kind == NodeKind::CosQ)
+            arb_max(den, as, ac, kPrec);
+        else
+            arb_add(den, as, ac, kPrec);
+        if (arb_contains_zero(den)) {
+            arb_clear(s); arb_clear(c); arb_clear(as);
+            arb_clear(ac); arb_clear(den);
+            return makePartial();
+        }
+        Eval out;
+        out.dom = a.dom;
+        arb_div(out.v,
+                (e.kind == NodeKind::SinQ || e.kind == NodeKind::SinD) ? s : c,
+                den, kPrec);
+        const bool ok = arb_is_finite(out.v);
+        arb_clear(s); arb_clear(c); arb_clear(as); arb_clear(ac); arb_clear(den);
+        if (!ok) {
+            out.dom = Domain::Partial;
+        }
+        return out;
+    }
+    case NodeKind::Atan: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        Eval out; out.dom = a.dom; arb_atan(out.v, a.v, kPrec); return out;
+    }
+    case NodeKind::Atan2: {
+        Eval y = evalArith(*e.args[0], box);
+        Eval x = evalArith(*e.args[1], box);
+        if (y.dom == Domain::Empty || x.dom == Domain::Empty)
+            return makeEmpty();
+        if (y.dom != Domain::Full || x.dom != Domain::Full)
+            return makePartial();
+        if (arb_contains_zero(y.v) && arb_contains_zero(x.v)) {
+            if (arb_is_zero(y.v) && arb_is_zero(x.v))
+                return makeEmpty();
+            return makePartial();
+        }
+        if (arb_contains_nonpositive(x.v) && arb_contains_zero(y.v))
+            return makePartial();
+        Eval out;
+        arb_atan2(out.v, y.v, x.v, kPrec);
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
+        return out;
+    }
+    case NodeKind::Sinh: case NodeKind::Cosh: case NodeKind::Tanh:
+    case NodeKind::Asinh: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        Eval out; out.dom = a.dom;
+        if (e.kind == NodeKind::Sinh) arb_sinh(out.v, a.v, kPrec);
+        else if (e.kind == NodeKind::Cosh) arb_cosh(out.v, a.v, kPrec);
+        else if (e.kind == NodeKind::Tanh) arb_tanh(out.v, a.v, kPrec);
+        else arb_asinh(out.v, a.v, kPrec);
+        return out;
+    }
+    case NodeKind::Floor: case NodeKind::Ceil: case NodeKind::Round:
+    case NodeKind::RoundDown: case NodeKind::Trunc: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        Eval out; out.dom = a.dom;
+        if (e.kind == NodeKind::Floor) {
+            arb_floor(out.v, a.v, kPrec);
+        } else if (e.kind == NodeKind::Ceil) {
+            arb_ceil(out.v, a.v, kPrec);
+        } else if (e.kind == NodeKind::Round) {
+            arb_t half;
+            arb_init(half);
+            arb_set_d(half, 0.5);
+            arb_add(out.v, a.v, half, kPrec);
+            arb_floor(out.v, out.v, kPrec);
+            arb_clear(half);
+        } else if (e.kind == NodeKind::RoundDown) {
+            arb_t half;
+            arb_init(half);
+            arb_set_d(half, 0.5);
+            arb_sub(out.v, a.v, half, kPrec);
+            arb_ceil(out.v, out.v, kPrec);
+            arb_clear(half);
+        } else {
+            arb_trunc(out.v, a.v, kPrec);
+        }
+        return out;
+    }
+    case NodeKind::Sign: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        Eval out;
+        if (arb_is_positive(a.v)) {
+            arb_set_si(out.v, 1);
+        } else if (arb_is_negative(a.v)) {
+            arb_set_si(out.v, -1);
+        } else if (arb_is_zero(a.v)) {
+            arb_zero(out.v);
+        } else {
+            arb_sgn(out.v, a.v);
+        }
+        out.dom = a.dom;
+        return out;
+    }
+    case NodeKind::Min:
+    case NodeKind::Max: {
+        Eval out = evalArith(*e.args[0], box);
+        if (out.dom == Domain::Empty)
+            return makeEmpty();
+        bool partial = out.dom != Domain::Full;
+        for (size_t i = 1; i < e.args.size(); ++i) {
+            Eval a = evalArith(*e.args[i], box);
+            if (a.dom == Domain::Empty)
+                return makeEmpty();
+            if (a.dom != Domain::Full)
+                partial = true;
+            out.dom = combineDomain(out.dom, a.dom);
+            if (e.kind == NodeKind::Min)
+                arb_min(out.v, out.v, a.v, kPrec);
+            else
+                arb_max(out.v, out.v, a.v, kPrec);
+        }
+        if (partial)
+            return makePartial();
+        return out;
+    }
+    case NodeKind::MinN:
+        return evalOrderStatistic(e, box, false);
+    case NodeKind::MaxN:
+        return evalOrderStatistic(e, box, true);
+    case NodeKind::Mod: {
+        Eval a = evalArith(*e.args[0], box);
+        Eval b = evalArith(*e.args[1], box);
+        if (a.dom == Domain::Empty || b.dom == Domain::Empty)
+            return makeEmpty();
+        if (a.dom != Domain::Full || b.dom != Domain::Full)
+            return makePartial();
+        arb_t absb;
+        arb_init(absb);
+        arb_abs(absb, b.v);
+        if (arb_contains_zero(absb)) {
+            arb_clear(absb);
+            if (arb_is_zero(b.v))
+                return makeEmpty();
+            return makePartial();
+        }
+        Eval out;
+        out.dom = combineDomain(a.dom, b.dom);
+        // mod is defined as the non-negative remainder, so a negative
+        // divisor uses |b| (mod(5,-3) = 2, not -1).
+        double alo = 0.0, ahi = 0.0, blo = 0.0, bhi = 0.0;
+        arbBounds(a.v, &alo, &ahi);
+        arbBounds(absb, &blo, &bhi);
+        // When the dividend spans at least one whole divisor the remainder
+        // sweeps all of [0, |b|), which is exactly the hull we would return.
+        // Deciding that in double arithmetic avoids the arb division/floor
+        // round trip, whose precision has to grow to resolve a quotient of
+        // 1e15 (the `mod(n!, 10^-|1.25x|)` case).
+        if (std::isfinite(alo) && std::isfinite(ahi) && std::isfinite(bhi) &&
+            bhi > 0.0 && ahi - alo >= bhi) {
+            // The dividend spans at least one whole divisor, so the
+            // remainder can be anywhere in [0, |b|).  Computing the
+            // quotient instead would divide by a possibly tiny divisor and
+            // then cancel, which is both slower and no tighter.
+            arb_t lo, hi;
+            arb_init(lo);
+            arb_init(hi);
+            arb_zero(lo);
+            arb_set(hi, absb);
+            arb_union(out.v, lo, hi, kPrec);
+            arb_clear(lo);
+            arb_clear(hi);
+            arb_clear(absb);
+            return out;
+        }
+        arb_t q;
+        arb_init(q);
+        arb_div(q, a.v, absb, kPrec);
+        arb_floor(q, q, kPrec);
+        arb_mul(q, q, absb, kPrec);
+        arb_sub(out.v, a.v, q, kPrec);
+        arb_clear(q);
+        // A remainder is always in [0, |b|).  When the quotient is huge
+        // (mod(n!, 10^-|1.25x|)) the subtraction above cancels almost
+        // completely and the naive hull is far wider than the truth, so
+        // intersect with the guaranteed range.
+        arb_t range;
+        arb_init(range);
+        arb_zero(range);
+        arb_union(range, range, absb, kPrec);
+        arb_intersection(out.v, out.v, range, kPrec);
+        arb_clear(range);
+        arb_clear(absb);
+        return out;
+    }
+    case NodeKind::Sinc: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        if (a.dom != Domain::Full) return makePartial();
+        if (arb_is_zero(a.v)) {
+            Eval out; arb_set_si(out.v, 1); return out;
+        }
+        if (arb_contains_zero(a.v))
+            return makePartial();
+        Eval out;
+        out.dom = a.dom;
+        arb_sinc(out.v, a.v, kPrec);
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
+        return out;
+    }
+    case NodeKind::Gamma: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        if (a.dom != Domain::Full) return makePartial();
+        // Gamma has poles at 0, -1, -2, ...; it is finite on the negative
+        // non-integer intervals as well (the manual calls it a continuous
+        // extension of factorial).
+        if (!arb_is_positive(a.v)) {
+            if (arb_contains_zero(a.v) ||
+                (arb_contains_int(a.v) && !arb_is_positive(a.v)))
+                return makePartial();
+        }
+        if (arb_contains_zero(a.v))
+            return makePartial();
+        Eval out;
+        out.dom = a.dom;
+        // Exact non-negative integers use the factorial definition; Arb's
+        // general gamma interval can straddle the exact value, which made
+        // curves such as y=3! invisible to point/equality tests.
+        fmpz_t z;
+        fmpz_init(z);
+        if (arb_is_int(a.v) && arb_get_unique_fmpz(z, a.v)) {
+            const slong zi = fmpz_get_si(z);
+            if (zi >= 1 && zi <= 1000)
+                arb_fac_ui(out.v, static_cast<ulong>(zi - 1), kPrec);
+            else
+                arb_gamma(out.v, a.v, kPrec);
+        } else if (!factorialHull(a.v, out.v)) {
+            arb_gamma(out.v, a.v, kPrec);
+        }
+        fmpz_clear(z);
+        if (!arb_is_finite(out.v))
+            out.dom = Domain::Partial;
+        return out;
+    }
+    case NodeKind::If: {
+        const Tri cond = evalBool(*e.args[0], box);
+        if (cond == Tri::True)
+            return evalArith(*e.args[1], box);
+        if (cond == Tri::False)
+            return evalArith(*e.args[2], box);
+        Eval a = evalArith(*e.args[1], box);
+        Eval b = evalArith(*e.args[2], box);
+        if (a.dom == Domain::Empty && b.dom == Domain::Empty)
+            return makeEmpty();
+        Eval out;
+        out.dom = (a.dom == Domain::Full && b.dom == Domain::Full)
+                    ? Domain::Full : Domain::Partial;
+        arb_union(out.v, a.v, b.v, kPrec);
+        return out;
+    }
+    case NodeKind::Param:
+        // An unbound parameter is a free variable for the graph; keep the
+        // result uncertain instead of inventing a value.
+        return makePartial();
+    case NodeKind::Inf: {
+        Eval out;
+        arb_set_d(out.v, 1e308);
+        return out;
+    }
+    case NodeKind::Set: {
+        if (e.args.empty())
+            return makePartial();
+        Eval out = evalArith(*e.args[0], box);
+        if (out.dom == Domain::Empty)
+            return makeEmpty();
+        bool partial = out.dom != Domain::Full;
+        for (std::size_t i = 1; i < e.args.size(); ++i) {
+            Eval a = evalArith(*e.args[i], box);
+            if (a.dom == Domain::Empty)
+                return makeEmpty();
+            if (a.dom != Domain::Full)
+                partial = true;
+            out.dom = combineDomain(out.dom, a.dom);
+            arb_t lo, hi;
+            arb_init(lo);
+            arb_init(hi);
+            arb_min(lo, out.v, a.v, kPrec);
+            arb_max(hi, out.v, a.v, kPrec);
+            arb_set(out.v, lo);
+            arb_union(out.v, out.v, hi, kPrec);
+            arb_clear(lo);
+            arb_clear(hi);
+        }
+        if (partial)
+            return makePartial();
+        return out;
+    }
+    case NodeKind::Log2: {
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom == Domain::Empty) return makeEmpty();
+        if (a.dom != Domain::Full) return makePartial();
+        if (arb_is_nonpositive(a.v)) return makeEmpty();
+        if (!arb_is_positive(a.v)) return makePartial();
+        Eval out;
+        out.dom = a.dom;
+        arb_log_base_ui(out.v, a.v, 2, kPrec);
+        return out;
+    }
+    case NodeKind::Root: {
+        Eval idx = evalArith(*e.args[0], box);
+        Eval val = evalArith(*e.args[1], box);
+        if (idx.dom == Domain::Empty || val.dom == Domain::Empty)
+            return makeEmpty();
+        if (idx.dom != Domain::Full || val.dom != Domain::Full)
+            return makePartial();
+        if (!arb_is_int(idx.v) || arb_is_zero(idx.v))
+            return makePartial();
+        fmpz_t n;
+        fmpz_init(n);
+        if (!arb_get_unique_fmpz(n, idx.v)) {
+            fmpz_clear(n);
+            return makePartial();
+        }
+        const slong nn = fmpz_get_si(n);
+        fmpz_clear(n);
+        if (nn == 0)
+            return makePartial();
+        if (nn == 2) {
+            if (arb_is_negative(val.v)) return makeEmpty();
+            if (!arb_is_nonnegative(val.v)) return makePartial();
+            Eval out;
+            out.dom = val.dom;
+            arb_sqrt(out.v, val.v, kPrec);
+            return out;
+        }
+        const bool odd = (nn % 2) != 0;
+        bool neg = false;
+        arb_t rad;
+        arb_init(rad);
+        if (arb_is_negative(val.v)) {
+            if (!odd) {
+                arb_clear(rad);
+                return makeEmpty();
+            }
+            arb_neg(rad, val.v);
+            neg = true;
+        } else if (!arb_is_nonnegative(val.v)) {
+            arb_clear(rad);
+            return makePartial();
+        } else {
+            arb_set(rad, val.v);
+        }
+        if (nn < 0) {
+            arb_clear(rad);
+            return makePartial();
+        }
+        Eval base, exponent;
+        arb_set(base.v, rad);
+        arb_set_d(exponent.v, 1.0 / double(nn));
+        Eval out;
+        out.dom = val.dom;
+        arb_pow(out.v, base.v, exponent.v, kPrec);
+        if (neg)
+            arb_neg(out.v, out.v);
+        arb_clear(rad);
+        return out;
+    }
+    case NodeKind::Gcd:
+    case NodeKind::Lcm: {
+        if (e.args.size() < 2)
+            return makePartial();
+        std::vector<Eval> vals;
+        vals.reserve(e.args.size());
+        for (const auto &arg : e.args) {
+            Eval v = evalArith(*arg, box);
+            if (v.dom == Domain::Empty) return makeEmpty();
+            if (v.dom != Domain::Full) return makePartial();
+            vals.push_back(std::move(v));
+        }
+        // Exact rational arguments (any mix of integers and reals): both the
+        // generalized gcd and lcm are exact.  For a = p/q and b = r/s in
+        // lowest terms, the largest rational d with a/d and b/d integral is
+        // gcd(p*s, r*q)/(q*s), so gcd(a,b) is a point interval rather than an
+        // over-approximation; lcm(a,b) = a*b/gcd(a,b).  This also reproduces
+        // The documented rule gcd(p/q, k) = gcd(p, k)/q.
+        if (vals.size() == 2 && arb_is_exact(vals[0].v) &&
+            arb_is_exact(vals[1].v)) {
+            fmpq_t q0, q1, g, prod, lcmv;
+            fmpq_init(q0);
+            fmpq_init(q1);
+            fmpq_init(g);
+            fmpq_init(prod);
+            fmpq_init(lcmv);
+            arb_get_simplest_fmpq(q0, vals[0].v);
+            arb_get_simplest_fmpq(q1, vals[1].v);
+            if (arb_contains_fmpq(vals[0].v, q0) &&
+                arb_contains_fmpq(vals[1].v, q1)) {
+                fmpq_gcd(g, q0, q1);
+                fmpq_t *res = &g;
+                if (e.kind != NodeKind::Gcd) {
+                    fmpq_mul(prod, q0, q1);
+                    fmpq_div(lcmv, prod, g);
+                    res = &lcmv;
+                }
+                Eval out;
+                arb_set_fmpq(out.v, *res, kPrec);
+                fmpq_clear(q0);
+                fmpq_clear(q1);
+                fmpq_clear(g);
+                fmpq_clear(prod);
+                fmpq_clear(lcmv);
+                return out;
+            }
+            fmpq_clear(q0);
+            fmpq_clear(q1);
+            fmpq_clear(g);
+            fmpq_clear(prod);
+            fmpq_clear(lcmv);
+        }
+        if (e.kind == NodeKind::Gcd && vals.size() == 2) {
+            fmpz_t i0, i1;
+            fmpz_init(i0);
+            fmpz_init(i1);
+            const bool i0Int = arb_is_int(vals[0].v) &&
+                arb_get_unique_fmpz(i0, vals[0].v);
+            const bool i1Int = arb_is_int(vals[1].v) &&
+                arb_get_unique_fmpz(i1, vals[1].v);
+            if (i0Int != i1Int) {
+                const slong kRaw = i0Int ? fmpz_get_si(i0) : fmpz_get_si(i1);
+                const long long kk = kRaw < 0
+                    ? -static_cast<long long>(kRaw)
+                    : static_cast<long long>(kRaw);
+                const Eval &real = i0Int ? vals[1] : vals[0];
+                if (kk > 0 && kk <= 256) {
+                    double lo = 0.0, hi = 0.0;
+                    arbBounds(real.v, &lo, &hi);
+                    if (hi > lo) {
+                        const double maxG = maxPossibleRealGcd(
+                            lo, hi, kk, divisorsOf(kk));
+                        if (maxG >= 0.0 && std::isfinite(maxG)) {
+                            fmpz_clear(i0);
+                            fmpz_clear(i1);
+                            Eval out;
+                            arb_t top;
+                            arb_init(top);
+                            arb_set_d(out.v, 0.0);
+                            arb_set_d(top, maxG);
+                            arb_union(out.v, out.v, top, kPrec);
+                            arb_clear(top);
+                            return out;
+                        }
+                    }
+                }
+            }
+            fmpz_clear(i0);
+            fmpz_clear(i1);
+            // Both arguments are genuinely real: for nonzero rational a,b,
+            // gcd(a,b) <= min(|a|,|b|).  If either interval can be zero,
+            // gcd(0,b)=|b|, so use the larger absolute bound.  Returning the
+            // rigorous over-approximation [0, upper] lets enclosing
+            // comparisons such as gcd(|x|,...)<=1 resolve regions where
+            // |x|<1.  Exact-integer cases stay on the exact path below.
+            if (!i0Int && !i1Int) {
+                double lo0 = 0.0, hi0 = 0.0, lo1 = 0.0, hi1 = 0.0;
+                arbBounds(vals[0].v, &lo0, &hi0);
+                arbBounds(vals[1].v, &lo1, &hi1);
+                const double m0 = std::max(std::abs(lo0), std::abs(hi0));
+                const double m1 = std::max(std::abs(lo1), std::abs(hi1));
+                const bool anyZero = (lo0 <= 0.0 && hi0 >= 0.0) ||
+                                     (lo1 <= 0.0 && hi1 >= 0.0);
+                const double upper = anyZero ? std::max(m0, m1)
+                                             : std::min(m0, m1);
+                if (std::isfinite(upper) && upper >= 0.0) {
+                    Eval out;
+                    arb_t top;
+                    arb_init(top);
+                    arb_set_d(out.v, 0.0);
+                    arb_set_d(top, upper);
+                    arb_union(out.v, out.v, top, kPrec);
+                    arb_clear(top);
+                    return out;
+                }
+            }
+        }
+        fmpz_t acc, tmp;
+        fmpz_init(acc);
+        fmpz_init(tmp);
+        if (!arb_is_int(vals[0].v) || !arb_get_unique_fmpz(acc, vals[0].v)) {
+            fmpz_clear(acc);
+            fmpz_clear(tmp);
+            return makePartial();
+        }
+        for (std::size_t i = 1; i < vals.size(); ++i) {
+            if (!arb_is_int(vals[i].v) || !arb_get_unique_fmpz(tmp, vals[i].v)) {
+                fmpz_clear(acc);
+                fmpz_clear(tmp);
+                return makePartial();
+            }
+            if (e.kind == NodeKind::Gcd)
+                fmpz_gcd(acc, acc, tmp);
+            else
+                fmpz_lcm(acc, acc, tmp);
+        }
+        Eval out;
+        arb_set_fmpz(out.v, acc);
+        fmpz_clear(acc);
+        fmpz_clear(tmp);
+        return out;
+    }
+    default:
+        return makePartial();
+    }
+}
+
+namespace {
+
+bool structurallyEqual(const Expr &a, const Expr &b) {
+    if (a.kind != b.kind || a.number != b.number || a.var != b.var ||
+        a.paramName != b.paramName || a.args.size() != b.args.size())
+        return false;
+    for (std::size_t i = 0; i < a.args.size(); ++i) {
+        if (!a.args[i] || !b.args[i])
+            return false;
+        if (!structurallyEqual(*a.args[i], *b.args[i]))
+            return false;
+    }
+    return true;
+}
+
+long long floorDivLL(long long a, long long b) {
+    long long q = a / b;
+    const long long r = a % b;
+    if (r < 0)
+        --q;
+    return q;
+}
+
+long long ceilDivLL(long long a, long long b) {
+    return -floorDivLL(-a, b);
+}
+
+bool hasCoprimeInRange(long long L, long long U, long long M) {
+    if (L > U)
+        return false;
+    if (M == 1)
+        return true;
+    std::vector<long long> primes;
+    long long n = M;
+    for (long long p = 2; p * p <= n; ++p) {
+        if (n % p == 0) {
+            primes.push_back(p);
+            while (n % p == 0)
+                n /= p;
+        }
+    }
+    if (n > 1)
+        primes.push_back(n);
+    if (primes.size() >= 20)
+        return true; // too many factors; be conservative
+    long long count = U - L + 1;
+    const int np = int(primes.size());
+    for (int mask = 1; mask < (1 << np); ++mask) {
+        long long prod = 1;
+        int bits = 0;
+        for (int i = 0; i < np; ++i) {
+            if (mask & (1 << i)) {
+                prod *= primes[std::size_t(i)];
+                ++bits;
+            }
+        }
+        const long long multiples = floorDivLL(U, prod) - floorDivLL(L - 1, prod);
+        if (bits & 1)
+            count -= multiples;
+        else
+            count += multiples;
+        if (count > 0 && mask == (1 << np) - 1)
+            break;
+    }
+    return count > 0;
+}
+
+std::vector<long long> divisorsOf(long long k) {
+    std::vector<long long> out;
+    for (long long d = 1; d * d <= k; ++d) {
+        if (k % d == 0) {
+            out.push_back(d);
+            if (d != k / d)
+                out.push_back(k / d);
+        }
+    }
+    std::sort(out.begin(), out.end(), std::greater<long long>());
+    return out;
+}
+
+// For rational a = p/q in lowest terms and nonzero integer k,
+// gcd(a, k) = gcd(p, k) / q.  Return the largest possible value over the
+// interval [aLo, aHi].
+double maxPossibleRealGcd(double aLo, double aHi, long long k,
+                          const std::vector<long long> &divs) {
+    const double width = aHi - aLo;
+    if (!(width > 0.0) || k == 0)
+        return 0.0;
+    const long long qmax = std::min<long long>(
+        2000, static_cast<long long>(std::ceil(1.0 / std::max(width, 1e-12))) + 2);
+    double best = 0.0;
+    for (long long q = 1; q <= qmax; ++q) {
+        if (double(k) / double(q) <= best * (1.0 - 1e-14))
+            break;
+        const double plD = std::ceil(aLo * double(q));
+        const double puD = std::floor(aHi * double(q));
+        if (!std::isfinite(plD) || !std::isfinite(puD) ||
+            std::fabs(plD) > 1e15 || std::fabs(puD) > 1e15)
+            break;
+        const long long pL = static_cast<long long>(plD);
+        const long long pU = static_cast<long long>(puD);
+        if (pL > pU)
+            continue;
+        for (long long d : divs) {
+            if (double(d) / double(q) <= best)
+                continue;
+            if (std::gcd(d, q) != 1)
+                continue;
+            const long long mL = ceilDivLL(pL, d);
+            const long long mU = floorDivLL(pU, d);
+            if (mL > mU)
+                continue;
+            const long long M = (k / d) * q;
+            if (hasCoprimeInRange(mL, mU, M)) {
+                best = double(d) / double(q);
+                break;
+            }
+        }
+    }
+    return best;
+}
+
+// True if some rational p/q in [aLo, aHi] has gcd(p/q, k) in [bLo, bHi].
+bool existsRealGcdInInterval(double aLo, double aHi, long long k,
+                             const std::vector<long long> &divs,
+                             double bLo, double bHi) {
+    if (!(bLo <= bHi) || bHi <= 0.0)
+        return false;
+    if (bLo <= 0.0) {
+        // gcd values are positive and approach 0 through large denominators;
+        // any non-degenerate interval contains rationals of arbitrary
+        // denominator.
+        return true;
+    }
+    if (!(aHi > aLo))
+        return true; // degenerate input: stay conservative
+    const double qcap = std::ceil(double(k) / bLo) + 1.0;
+    if (!(qcap < 4000.0))
+        return true;
+    const long long qmax = static_cast<long long>(qcap);
+    for (long long q = 1; q <= qmax; ++q) {
+        if (double(k) / double(q) < bLo)
+            break;
+        const double plD = std::ceil(aLo * double(q));
+        const double puD = std::floor(aHi * double(q));
+        if (!std::isfinite(plD) || !std::isfinite(puD) ||
+            std::fabs(plD) > 1e15 || std::fabs(puD) > 1e15)
+            break;
+        const long long pL = static_cast<long long>(plD);
+        const long long pU = static_cast<long long>(puD);
+        if (pL > pU)
+            continue;
+        for (long long d : divs) {
+            const double value = double(d) / double(q);
+            if (value < bLo)
+                break; // divs are descending
+            if (value > bHi)
+                continue;
+            if (std::gcd(d, q) != 1)
+                continue;
+            const long long mL = ceilDivLL(pL, d);
+            const long long mU = floorDivLL(pU, d);
+            if (mL > mU)
+                continue;
+            const long long M = (k / d) * q;
+            if (hasCoprimeInRange(mL, mU, M))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Special comparison handling for gcd(real interval, exact integer).
+// gcd is generalized to reals: for reduced a=p/q, gcd(a,k)=gcd(p,k)/q.
+// Comparing that value set with an interval can be decided much more tightly
+// than a plain hull [0, max].  Eq/Ne use the coprime search; inequalities use
+// the proven supremum of the gcd value set (and the fact that gcd > 0 for
+// integer k > 0) to return True/False where possible.
+bool compareRealGcd(const Expr &e, const Box &box, Tri &result) {
+    if ((e.kind != NodeKind::Eq && e.kind != NodeKind::Ne &&
+         e.kind != NodeKind::Lt && e.kind != NodeKind::Le &&
+         e.kind != NodeKind::Gt && e.kind != NodeKind::Ge) ||
+        e.args.size() != 2)
+        return false;
+    const std::shared_ptr<Expr> *gExpr = nullptr;
+    const std::shared_ptr<Expr> *other = nullptr;
+    NodeKind op = e.kind;
+    if (e.args[0] && e.args[0]->kind == NodeKind::Gcd) {
+        gExpr = &e.args[0];
+        other = &e.args[1];
+    } else if (e.args[1] && e.args[1]->kind == NodeKind::Gcd) {
+        gExpr = &e.args[1];
+        other = &e.args[0];
+        // Flip the comparison so op is always gcd OP target.
+        if (op == NodeKind::Lt) op = NodeKind::Gt;
+        else if (op == NodeKind::Le) op = NodeKind::Ge;
+        else if (op == NodeKind::Gt) op = NodeKind::Lt;
+        else if (op == NodeKind::Ge) op = NodeKind::Le;
+    } else {
+        return false;
+    }
+    const Expr &g = **gExpr;
+    if (g.args.size() != 2)
+        return false;
+    Eval a = evalArith(*g.args[0], box);
+    Eval b = evalArith(*g.args[1], box);
+    if (a.dom != Domain::Full || b.dom != Domain::Full)
+        return false;
+    fmpz_t fa, fb;
+    fmpz_init(fa);
+    fmpz_init(fb);
+    const bool aInt = arb_is_int(a.v) && arb_get_unique_fmpz(fa, a.v);
+    const bool bInt = arb_is_int(b.v) && arb_get_unique_fmpz(fb, b.v);
+    if (aInt == bInt) {
+        fmpz_clear(fa);
+        fmpz_clear(fb);
+        return false; // both integers -> generic path; neither -> unknown
+    }
+    const slong ks = aInt ? fmpz_get_si(fa) : fmpz_get_si(fb);
+    Eval real = aInt ? b : a;
+    fmpz_clear(fa);
+    fmpz_clear(fb);
+    long long k = ks < 0 ? -static_cast<long long>(ks) : static_cast<long long>(ks);
+    if (k == 0 || k > 256)
+        return false;
+    Eval target = evalArith(**other, box);
+    if (target.dom == Domain::Empty) {
+        result = Tri::False;
+        return true;
+    }
+    if (target.dom != Domain::Full) {
+        result = Tri::Unknown;
+        return true;
+    }
+    double aLo = 0.0, aHi = 0.0, bLo = 0.0, bHi = 0.0;
+    arbBounds(real.v, &aLo, &aHi);
+    arbBounds(target.v, &bLo, &bHi);
+    if (!(aHi > aLo) && op != NodeKind::Eq && op != NodeKind::Ne)
+        return false;
+    const std::vector<long long> divs = divisorsOf(k);
+    const double maxG = maxPossibleRealGcd(aLo, aHi, k, divs);
+    if (op == NodeKind::Eq || op == NodeKind::Ne) {
+        const bool exists = bLo <= maxG &&
+            existsRealGcdInInterval(aLo, aHi, k, divs, bLo, bHi);
+        if (!exists)
+            result = op == NodeKind::Eq ? Tri::False : Tri::True;
+        else
+            result = Tri::Unknown;
+        return true;
+    }
+    // gcd(x,k) >= 1/q > 0 for every rational x and integer k > 0.
+    switch (op) {
+    case NodeKind::Lt:
+        if (bHi <= 0.0) { result = Tri::False; return true; }
+        if (maxG < bLo) { result = Tri::True; return true; }
+        break;
+    case NodeKind::Le:
+        if (bHi < 0.0) { result = Tri::False; return true; }
+        if (maxG <= bLo) { result = Tri::True; return true; }
+        break;
+    case NodeKind::Gt:
+        if (bHi <= 0.0) { result = Tri::True; return true; }
+        if (maxG <= bLo) { result = Tri::False; return true; }
+        break;
+    case NodeKind::Ge:
+        if (bHi <= 0.0) { result = Tri::True; return true; }
+        if (maxG < bLo) { result = Tri::False; return true; }
+        break;
+    default:
+        break;
+    }
+    result = Tri::Unknown;
+    return true;
+}
+
+} // namespace
+
+Tri evalBool(const Expr &e, const Box &box) {
+    switch (e.kind) {
+    case NodeKind::True: return Tri::True;
+    case NodeKind::False: return Tri::False;
+    case NodeKind::Not: {
+        const Tri a = evalBool(*e.args[0], box);
+        if (a == Tri::True) return Tri::False;
+        if (a == Tri::False) return Tri::True;
+        return Tri::Unknown;
+    }
+    case NodeKind::And: {
+        const Tri a = evalBool(*e.args[0], box);
+        if (a == Tri::False) return Tri::False;
+        const Tri b = evalBool(*e.args[1], box);
+        if (b == Tri::False) return Tri::False;
+        if (a == Tri::True && b == Tri::True) return Tri::True;
+        return Tri::Unknown;
+    }
+    case NodeKind::Or: {
+        const Tri a = evalBool(*e.args[0], box);
+        if (a == Tri::True) return Tri::True;
+        const Tri b = evalBool(*e.args[1], box);
+        if (b == Tri::True) return Tri::True;
+        if (a == Tri::False && b == Tri::False) return Tri::False;
+        return Tri::Unknown;
+    }
+    case NodeKind::If: {
+        const Tri cond = evalBool(*e.args[0], box);
+        if (cond == Tri::True) return evalBool(*e.args[1], box);
+        if (cond == Tri::False) return evalBool(*e.args[2], box);
+        const Tri a = evalBool(*e.args[1], box);
+        const Tri b = evalBool(*e.args[2], box);
+        if (a == Tri::True && b == Tri::True) return Tri::True;
+        if (a == Tri::False && b == Tri::False) return Tri::False;
+        return Tri::Unknown;
+    }
+    case NodeKind::Eq:
+    case NodeKind::Ne:
+    case NodeKind::Lt:
+    case NodeKind::Le:
+    case NodeKind::Gt:
+    case NodeKind::Ge: {
+        // Identical operand trees denote the same value, not two independent
+        // interval estimates.  Arb's interval comparison cannot prove
+        // sin(x) <= sin(x) from a single non-degenerate ball, which used to
+        // leave identities such as x^2=x^2 entirely unresolved.
+        if (structurallyEqual(*e.args[0], *e.args[1])) {
+            switch (e.kind) {
+            case NodeKind::Eq:
+            case NodeKind::Le:
+            case NodeKind::Ge:
+                return Tri::True;
+            case NodeKind::Ne:
+            case NodeKind::Lt:
+            case NodeKind::Gt:
+                return Tri::False;
+            default:
+                break;
+            }
+        }
+        Tri special = Tri::Unknown;
+        if (compareRealGcd(e, box, special))
+            return special;
+        Eval a = evalArith(*e.args[0], box);
+        Eval b = evalArith(*e.args[1], box);
+        if (a.dom == Domain::Empty || b.dom == Domain::Empty)
+            return Tri::False;
+        if (a.dom == Domain::Partial || b.dom == Domain::Partial)
+            return Tri::Unknown;
+        switch (e.kind) {
+        case NodeKind::Eq:
+            if (arb_eq(a.v, b.v)) return Tri::True;
+            if (arb_ne(a.v, b.v)) return Tri::False;
+            return Tri::Unknown;
+        case NodeKind::Ne:
+            if (arb_ne(a.v, b.v)) return Tri::True;
+            if (arb_eq(a.v, b.v)) return Tri::False;
+            return Tri::Unknown;
+        case NodeKind::Lt:
+            if (arb_lt(a.v, b.v)) return Tri::True;
+            if (arb_ge(a.v, b.v)) return Tri::False;
+            return Tri::Unknown;
+        case NodeKind::Le:
+            if (arb_le(a.v, b.v)) return Tri::True;
+            if (arb_gt(a.v, b.v)) return Tri::False;
+            return Tri::Unknown;
+        case NodeKind::Gt:
+            if (arb_gt(a.v, b.v)) return Tri::True;
+            if (arb_le(a.v, b.v)) return Tri::False;
+            return Tri::Unknown;
+        case NodeKind::Ge:
+            if (arb_ge(a.v, b.v)) return Tri::True;
+            if (arb_lt(a.v, b.v)) return Tri::False;
+            return Tri::Unknown;
+        default:
+            return Tri::Unknown;
+        }
+    }
+    default:
+        return Tri::Unknown;
+    }
+}
+
+bool exprContinuous(const Expr &e) {
+    switch (e.kind) {
+    case NodeKind::Param:
+    case NodeKind::Set:
+    case NodeKind::MultiInv:
+    case NodeKind::Gcd:
+    case NodeKind::Lcm:
+    case NodeKind::Root:
+        return false;
+    case NodeKind::Div:
+    case NodeKind::Tan: case NodeKind::Cot: case NodeKind::Sec: case NodeKind::Csc:
+    case NodeKind::Atan2: case NodeKind::Floor: case NodeKind::Ceil:
+    case NodeKind::Round: case NodeKind::RoundDown: case NodeKind::Trunc:
+    case NodeKind::Sign: case NodeKind::Mod:
+    case NodeKind::Sinc: case NodeKind::If:
+    case NodeKind::Eq: case NodeKind::Ne: case NodeKind::Lt:
+    case NodeKind::Le: case NodeKind::Gt: case NodeKind::Ge:
+    case NodeKind::And: case NodeKind::Or: case NodeKind::Not:
+        return false;
+    case NodeKind::Pow: {
+        if (e.args.size() != 2)
+            return false;
+        double n = 0.0;
+        if (!isIntegerNumber(*e.args[1], &n))
+            return false;
+        return exprContinuous(*e.args[0]);
+    }
+    default:
+        for (const auto &a : e.args)
+            if (a && !exprContinuous(*a))
+                return false;
+        return true;
+    }
+}
+
+bool exprContinuousOnBox(const Expr &e, const Box &box) {
+    switch (e.kind) {
+    case NodeKind::Var:
+        if (e.var == Var::Theta) {
+            // atan2 is discontinuous across the negative x-axis cut and
+            // undefined at the origin; boxes crossing either cannot use IVT.
+            if (box.x0 <= 0.0 && box.x1 >= 0.0 &&
+                box.y0 <= 0.0 && box.y1 >= 0.0)
+                return false;
+            if (box.x1 < 0.0 && box.y0 <= 0.0 && box.y1 >= 0.0)
+                return false;
+        }
+        return true;
+    case NodeKind::Gamma: {
+        if (e.args.size() != 1 || !exprContinuousOnBox(*e.args[0], box))
+            return false;
+        Eval a = evalArith(*e.args[0], box);
+        if (a.dom != Domain::Full)
+            return false;
+        return !arb_contains_zero(a.v) &&
+               !(arb_contains_int(a.v) && !arb_is_positive(a.v));
+    }
+    case NodeKind::Div: {
+        if (e.args.size() != 2)
+            return false;
+        Eval den = evalArith(*e.args[1], box);
+        if (den.dom != Domain::Full || arb_contains_zero(den.v))
+            return false;
+        return exprContinuousOnBox(*e.args[0], box) &&
+               exprContinuousOnBox(*e.args[1], box);
+    }
+    case NodeKind::Tan:
+    case NodeKind::Cot:
+    case NodeKind::Sec:
+    case NodeKind::Csc: {
+        if (e.args.size() != 1 || !exprContinuousOnBox(*e.args[0], box))
+            return false;
+        Eval arg = evalArith(*e.args[0], box);
+        if (arg.dom != Domain::Full)
+            return false;
+        Eval c;
+        if (e.kind == NodeKind::Tan || e.kind == NodeKind::Sec)
+            arb_cos(c.v, arg.v, kPrec);
+        else
+            arb_sin(c.v, arg.v, kPrec);
+        return !arb_contains_zero(c.v);
+    }
+    case NodeKind::Floor:
+    case NodeKind::Ceil:
+    case NodeKind::Round:
+    case NodeKind::RoundDown:
+    case NodeKind::Trunc: {
+        if (e.args.size() != 1 || !exprContinuousOnBox(*e.args[0], box))
+            return false;
+        Eval val = evalArith(e, box);
+        if (val.dom != Domain::Full)
+            return false;
+        double lo = 0.0, hi = 0.0;
+        arbBounds(val.v, &lo, &hi);
+        if (e.kind == NodeKind::Floor)
+            return std::floor(lo) == std::floor(hi);
+        if (e.kind == NodeKind::Ceil)
+            return std::ceil(lo) == std::ceil(hi);
+        if (e.kind == NodeKind::Round)
+            return std::floor(lo + 0.5) == std::floor(hi + 0.5);
+        if (e.kind == NodeKind::RoundDown)
+            return std::ceil(lo - 0.5) == std::ceil(hi - 0.5);
+        return std::trunc(lo) == std::trunc(hi);
+    }
+    case NodeKind::Sign: {
+        if (e.args.size() != 1 || !exprContinuousOnBox(*e.args[0], box))
+            return false;
+        Eval arg = evalArith(*e.args[0], box);
+        return arg.dom == Domain::Full && !arb_contains_zero(arg.v);
+    }
+    case NodeKind::If: {
+        if (e.args.size() != 3)
+            return false;
+        const Tri c = evalBool(*e.args[0], box);
+        if (c == Tri::True)
+            return exprContinuousOnBox(*e.args[1], box);
+        if (c == Tri::False)
+            return exprContinuousOnBox(*e.args[2], box);
+        return false;
+    }
+    case NodeKind::Sqrt:
+    case NodeKind::Log:
+    case NodeKind::Log10:
+    case NodeKind::Log2:
+    case NodeKind::Asin:
+    case NodeKind::Acos:
+    case NodeKind::Acosh:
+    case NodeKind::Atanh: {
+        Eval val = evalArith(e, box);
+        return val.dom == Domain::Full && exprContinuousOnBox(*e.args[0], box);
+    }
+    case NodeKind::Pow: {
+        if (e.args.size() != 2)
+            return false;
+        double n = 0.0;
+        if (isIntegerNumber(*e.args[1], &n))
+            return exprContinuousOnBox(*e.args[0], box);
+        // A real power with a variable exponent is continuous wherever the
+        // base is strictly positive (for example x^x on x > 0).
+        if (!exprContinuousOnBox(*e.args[0], box) ||
+            !exprContinuousOnBox(*e.args[1], box))
+            return false;
+        Eval base = evalArith(*e.args[0], box);
+        Eval exp = evalArith(*e.args[1], box);
+        return base.dom == Domain::Full && exp.dom == Domain::Full &&
+               arb_is_positive(base.v) && !arb_contains_zero(exp.v);
+    }
+    case NodeKind::Atan2: {
+        if (e.args.size() != 2 ||
+            !exprContinuousOnBox(*e.args[0], box) ||
+            !exprContinuousOnBox(*e.args[1], box))
+            return false;
+        Eval yy = evalArith(*e.args[0], box);
+        Eval xx = evalArith(*e.args[1], box);
+        if (yy.dom != Domain::Full || xx.dom != Domain::Full)
+            return false;
+        double xlo = 0.0, xhi = 0.0, ylo = 0.0, yhi = 0.0;
+        arbBounds(xx.v, &xlo, &xhi);
+        arbBounds(yy.v, &ylo, &yhi);
+        // atan2 is discontinuous along the negative x-axis (y=0, x<=0)
+        // and undefined at the origin; boxes intersecting that set cannot
+        // use the IVT.
+        if (ylo <= 0.0 && yhi >= 0.0 && xlo <= 0.0)
+            return false;
+        return true;
+    }
+    case NodeKind::Mod:
+    case NodeKind::Sinc:
+    case NodeKind::MultiInv:
+    case NodeKind::Param:
+    case NodeKind::Gcd:
+    case NodeKind::Lcm:
+    case NodeKind::Root:
+    case NodeKind::Eq:
+    case NodeKind::Ne:
+    case NodeKind::Lt:
+    case NodeKind::Le:
+    case NodeKind::Gt:
+    case NodeKind::Ge:
+    case NodeKind::And:
+    case NodeKind::Or:
+    case NodeKind::Not:
+    case NodeKind::True:
+    case NodeKind::False:
+        return false;
+    default:
+        for (const auto &a : e.args)
+            if (a && !exprContinuousOnBox(*a, box))
+                return false;
+        return true;
+    }
+}
+
+} // namespace gq

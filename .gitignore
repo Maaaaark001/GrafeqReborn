@@ -1,0 +1,30 @@
+# Build trees and local release folder
+/build/
+/build-*/
+/release/
+
+# Local analysis / test output
+.scratch/
+/tmp/
+__pycache__/
+*.log
+*.tmp
+*.bak
+*.pdb
+*.ilk
+*.exp
+
+# Vendored FLINT/Arb + OpenBLAS binaries are local-only (large);
+# their license texts under third_party/flint-licenses/ are tracked.
+/third_party/flint-ucrt64/
+
+# Toolchain/runtime binaries (the source is what this repository tracks)
+*.exe
+*.dll
+*.a
+*.o
+*.obj
+
+# Qt artifacts from any legacy checkout
+**/Qt6*.dll
+**/windeployqt*.exe

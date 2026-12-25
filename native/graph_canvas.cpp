@@ -1,0 +1,939 @@
+#include "graph_canvas.h"
+
+#include "gq_c.h"
+#include "png_writer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <windowsx.h>
+
+namespace {
+
+constexpr wchar_t kCanvasClass[] = L"GrafEqRebornCanvas";
+
+double niceStep(double span) {
+    if (!(span > 0.0) || !std::isfinite(span))
+        return 1.0;
+    const double raw = span / 10.0;
+    const double mag = std::pow(10.0, std::floor(std::log10(raw)));
+    const double n = raw / mag;
+    const double f = n < 1.5 ? 1.0 : n < 3.0 ? 2.0 : n < 7.0 ? 5.0 : 10.0;
+    return f * mag;
+}
+
+constexpr double kPi = 3.14159265358979323846;
+
+// Polar view scope helpers.  Angles are degrees, 0 along +x, counter-clockwise.
+// The scope is clipped to the view rectangle as well, so a scope larger than
+// the visible area simply fills it.
+double polarAutoR(const GraphDoc &doc) {
+    return std::min((doc.xmax - doc.xmin) * 0.5, (doc.ymax - doc.ymin) * 0.5);
+}
+
+double polarRMax(const GraphDoc &doc) {
+    const double autoR = polarAutoR(doc);
+    if (std::isfinite(doc.polarRMax) && doc.polarRMax > 0.0)
+        return doc.polarRMax;
+    return autoR;
+}
+
+double polarRMin(const GraphDoc &doc, double rmax) {
+    double r = std::isfinite(doc.polarRMin) ? doc.polarRMin : 0.0;
+    if (r < 0.0)
+        r = 0.0;
+    if (r > rmax)
+        r = rmax;
+    return r;
+}
+
+// Returns the normalized start angle and positive span in degrees.  A span
+// >= 360 means the full circle.
+bool polarThetaScope(const GraphDoc &doc, double &start, double &span) {
+    double lo = std::isfinite(doc.polarThetaMin) ? doc.polarThetaMin : 0.0;
+    double hi = std::isfinite(doc.polarThetaMax) ? doc.polarThetaMax : 360.0;
+    if (hi - lo >= 360.0 - 1e-9) {
+        start = 0.0;
+        span = 360.0;
+        return false; // not partial
+    }
+    lo = std::fmod(lo, 360.0);
+    if (lo < 0.0)
+        lo += 360.0;
+    double delta = std::fmod(hi - doc.polarThetaMin, 360.0);
+    if (delta < 0.0)
+        delta += 360.0;
+    // Keep a full-circle default from becoming a zero-width sector due to
+    // floating-point rounding on 360.
+    if (delta < 1e-9 && std::fabs(hi - doc.polarThetaMin) > 1e-9)
+        delta = 0.0;
+    start = lo;
+    span = delta;
+    return true;
+}
+
+bool polarAngleAllowed(const GraphDoc &doc, double deg) {
+    double start = 0.0, span = 360.0;
+    if (!polarThetaScope(doc, start, span))
+        return true;
+    double d = std::fmod(deg - start, 360.0);
+    if (d < 0.0)
+        d += 360.0;
+    return d <= span + 1e-9;
+}
+
+bool polarPointAllowed(const GraphDoc &doc, double wx, double wy) {
+    const double rmax = polarRMax(doc);
+    const double rmin = polarRMin(doc, rmax);
+    const double r = std::hypot(wx, wy);
+    if (r + 1e-12 < rmin || r - 1e-12 > rmax)
+        return false;
+    if (r <= 1e-15)
+        return rmin <= 0.0;
+    double deg = std::atan2(wy, wx) * 180.0 / kPi;
+    if (deg < 0.0)
+        deg += 360.0;
+    return polarAngleAllowed(doc, deg);
+}
+
+struct PolarProjection {
+    bool polar = false;
+    double xmin = 0, xmax = 1, ymin = 0, ymax = 1;
+    double rmin = 0, rmax = 10;
+    double thetaStart = 0, thetaSpan = 360;
+    bool partial = false;
+};
+
+PolarProjection computeProjection(const GraphDoc &doc, int width, int height) {
+    PolarProjection p;
+    if (!doc.polar || width <= 0 || height <= 0) {
+        p.xmin = doc.xmin; p.xmax = doc.xmax;
+        p.ymin = doc.ymin; p.ymax = doc.ymax;
+        return p;
+    }
+    p.polar = true;
+    p.rmax = polarRMax(doc);
+    if (!(p.rmax > 0.0) || !std::isfinite(p.rmax))
+        p.rmax = 10.0;
+    p.rmin = polarRMin(doc, p.rmax);
+    p.partial = polarThetaScope(doc, p.thetaStart, p.thetaSpan);
+    if (p.thetaSpan < 1e-6)
+        p.thetaSpan = 1e-6;
+    double bx0 = 1e300, bx1 = -1e300, by0 = 1e300, by1 = -1e300;
+    auto addAngle = [&](double deg) {
+        const double a = deg * kPi / 180.0;
+        const double x = p.rmax * std::cos(a);
+        const double y = p.rmax * std::sin(a);
+        bx0 = std::min(bx0, x); bx1 = std::max(bx1, x);
+        by0 = std::min(by0, y); by1 = std::max(by1, y);
+    };
+    if (!p.partial || p.thetaSpan >= 360.0 - 1e-9) {
+        bx0 = -p.rmax; bx1 = p.rmax;
+        by0 = -p.rmax; by1 = p.rmax;
+    } else {
+        addAngle(p.thetaStart);
+        addAngle(p.thetaStart + p.thetaSpan);
+        double base = std::floor(p.thetaStart / 90.0) * 90.0;
+        for (double a = base - 90.0; a <= p.thetaStart + p.thetaSpan + 90.0; a += 90.0) {
+            if (a > p.thetaStart + 1e-9 && a < p.thetaStart + p.thetaSpan - 1e-9)
+                addAngle(a);
+        }
+    }
+    const double bw = std::max(bx1 - bx0, 1e-9);
+    const double bh = std::max(by1 - by0, 1e-9);
+    double scale = std::min(double(width) / bw, double(height) / bh);
+    if (!(scale > 0.0) || !std::isfinite(scale))
+        scale = 1.0;
+    const double cx = (bx0 + bx1) * 0.5;
+    const double cy = (by0 + by1) * 0.5;
+    p.xmin = cx - double(width) * 0.5 / scale;
+    p.xmax = cx + double(width) * 0.5 / scale;
+    p.ymin = cy - double(height) * 0.5 / scale;
+    p.ymax = cy + double(height) * 0.5 / scale;
+    return p;
+}
+
+int polarPx(double wx, const PolarProjection &p, int w) {
+    return int(std::lround((wx - p.xmin) / (p.xmax - p.xmin) * double(w) - 0.5));
+}
+
+int polarPy(double wy, const PolarProjection &p, int h) {
+    return int(std::lround((p.ymax - wy) / (p.ymax - p.ymin) * double(h) - 0.5));
+}
+
+int mapX(double x, double xmin, double xmax, int w) {
+    return int(std::lround((x - xmin) / (xmax - xmin) * double(w - 1)));
+}
+
+int mapY(double y, double ymin, double ymax, int h) {
+    return int(std::lround(double(h - 1) - (y - ymin) / (ymax - ymin) * double(h - 1)));
+}
+
+void fillBackground(unsigned char *bits, int w, int h, COLORREF color) {
+    const unsigned char b = GetBValue(color);
+    const unsigned char g = GetGValue(color);
+    const unsigned char r = GetRValue(color);
+    for (int i = 0; i < w * h; ++i) {
+        bits[std::size_t(i) * 4 + 0] = b;
+        bits[std::size_t(i) * 4 + 1] = g;
+        bits[std::size_t(i) * 4 + 2] = r;
+        bits[std::size_t(i) * 4 + 3] = 255;
+    }
+}
+
+void drawGraph(HDC dc, int w, int h, const GraphDoc &doc,
+               const std::vector<Layer> &layers, bool rendering) {
+    if (w <= 0 || h <= 0)
+        return;
+    const double xmin = doc.xmin, xmax = doc.xmax;
+    const double ymin = doc.ymin, ymax = doc.ymax;
+    if (!(xmax > xmin) || !(ymax > ymin))
+        return;
+    const HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(226, 229, 235));
+    const HPEN axisPen = CreatePen(PS_SOLID, 1, RGB(35, 43, 55));
+    const HPEN tickPen = CreatePen(PS_SOLID, 1, RGB(35, 43, 55));
+    const HPEN oldPen = static_cast<HPEN>(SelectObject(dc, gridPen));
+    const HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(dc, GetStockObject(NULL_BRUSH)));
+    const HFONT oldFont = static_cast<HFONT>(SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT)));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(35, 43, 55));
+    const UINT oldAlign = SetTextAlign(dc, TA_CENTER | TA_TOP);
+    const double sx = niceStep(xmax - xmin);
+    const double sy = niceStep(ymax - ymin);
+    const bool axisXVisible = ymin <= 0.0 && ymax >= 0.0;
+    const bool axisYVisible = xmin <= 0.0 && xmax >= 0.0;
+
+    if (doc.polar) {
+        // Polar view: the configured r/theta range is the viewport.  The
+        // wedge's Cartesian bounding box is fitted into the canvas with
+        // equal x/y scale (so circles stay circular and partial sectors fill
+        // the window instead of being clipped out of a fixed x/y rectangle).
+        const PolarProjection proj = computeProjection(doc, w, h);
+        const double scopeR = proj.rmax;
+        const double innerR = proj.rmin;
+        auto mapPX = [&](double wx) { return polarPx(wx, proj, w); };
+        auto mapPY = [&](double wy) { return polarPy(wy, proj, h); };
+        const double rstep = niceStep(std::max(scopeR - innerR, 1e-9) * 2.0);
+        std::vector<double> ringRadii;
+        if (innerR > 1e-12)
+            ringRadii.push_back(innerR);
+        const double firstRing = std::ceil((innerR + 1e-12) / rstep) * rstep;
+        for (double r = firstRing; r <= scopeR * 1.000001 && ringRadii.size() < 64;
+             r += rstep) {
+            if (r > innerR + rstep * 1e-6)
+                ringRadii.push_back(r);
+        }
+        if (ringRadii.empty() || ringRadii.back() < scopeR * (1.0 - 1e-9)) {
+            if (scopeR > innerR + 1e-12)
+                ringRadii.push_back(scopeR);
+        }
+        const bool partialTheta = proj.partial && proj.thetaSpan < 360.0 - 1e-9;
+        const double thetaStart = proj.thetaStart;
+        const double thetaSpan = proj.thetaSpan;
+        auto angleAllowed = [&](double deg) {
+            return polarAngleAllowed(doc, deg);
+        };
+        if (doc.grid) {
+            std::vector<POINT> ring;
+            ring.reserve(361);
+            for (double r : ringRadii) {
+                ring.clear();
+                const double a0 = partialTheta ? thetaStart : 0.0;
+                const double a1 = partialTheta ? thetaStart + thetaSpan : 360.0;
+                const int steps = partialTheta
+                    ? std::max(2, int(std::ceil((a1 - a0) / 3.0)))
+                    : 360;
+                for (int i = 0; i <= steps; ++i) {
+                    const double a = (a0 + (a1 - a0) * double(i) / double(steps)) *
+                                     kPi / 180.0;
+                    POINT pt;
+                    pt.x = mapPX(r * std::cos(a));
+                    pt.y = mapPY(r * std::sin(a));
+                    ring.push_back(pt);
+                }
+                Polyline(dc, ring.data(), int(ring.size()));
+            }
+        }
+        if (doc.axes || doc.grid) {
+            SelectObject(dc, axisPen);
+            auto drawRay = [&](double deg) {
+                const double a = deg * kPi / 180.0;
+                const int px = mapPX(scopeR * std::cos(a));
+                const int py = mapPY(scopeR * std::sin(a));
+                const int qx = mapPX(innerR * std::cos(a));
+                const int qy = mapPY(innerR * std::sin(a));
+                MoveToEx(dc, qx, qy, nullptr);
+                LineTo(dc, px, py);
+            };
+            if (partialTheta) {
+                drawRay(thetaStart);
+                drawRay(thetaStart + thetaSpan);
+                double base = std::ceil((thetaStart + 1e-9) / 30.0) * 30.0;
+                for (double a = base; a < thetaStart + thetaSpan - 1e-9; a += 30.0) {
+                    if (std::fabs(a - thetaStart) > 1e-6 &&
+                        std::fabs(a - (thetaStart + thetaSpan)) > 1e-6)
+                        drawRay(a);
+                }
+            } else {
+                for (int deg = 0; deg < 360; deg += 30)
+                    drawRay(double(deg));
+            }
+        }
+        if (doc.ticks) {
+            char label[64];
+            SelectObject(dc, tickPen);
+            const double tickAngle = angleAllowed(0.0)
+                ? 0.0
+                : thetaStart + thetaSpan * 0.5;
+            const double ta = tickAngle * kPi / 180.0;
+            const double pxPerUnit = double(w) / (proj.xmax - proj.xmin);
+            for (double r : ringRadii) {
+                const int px = mapPX(r * std::cos(ta));
+                const int py = mapPY(r * std::sin(ta));
+                const int dx = int(std::lround(-std::sin(ta) * 4.0));
+                const int dy = int(std::lround(-std::cos(ta) * 4.0));
+                if (!(pxPerUnit > 0.0))
+                    continue;
+                MoveToEx(dc, px - dx, py - dy, nullptr);
+                LineTo(dc, px + dx, py + dy);
+                std::snprintf(label, sizeof(label), "%.4g", r);
+                SetTextAlign(dc, TA_LEFT | TA_TOP);
+                TextOutA(dc, px + 4, py + 4, label, int(std::strlen(label)));
+            }
+            SetTextAlign(dc, TA_CENTER | TA_BOTTOM);
+            for (int deg = 0; deg < 360; deg += 90) {
+                if (!angleAllowed(double(deg)))
+                    continue;
+                const double a = double(deg) * kPi / 180.0;
+                const int px = mapPX(0.82 * scopeR * std::cos(a));
+                const int py = mapPY(0.82 * scopeR * std::sin(a));
+                std::snprintf(label, sizeof(label), "%d", deg);
+                TextOutA(dc, px, py, label, int(std::strlen(label)));
+            }
+            SetTextAlign(dc, TA_CENTER | TA_TOP);
+        }
+    } else if (doc.grid) {
+        for (double x = std::ceil(xmin / sx) * sx; x <= xmax + sx * 1e-6; x += sx) {
+            const int px = mapX(x, xmin, xmax, w);
+            MoveToEx(dc, px, 0, nullptr);
+            LineTo(dc, px, h);
+        }
+        for (double y = std::ceil(ymin / sy) * sy; y <= ymax + sy * 1e-6; y += sy) {
+            const int py = mapY(y, ymin, ymax, h);
+            MoveToEx(dc, 0, py, nullptr);
+            LineTo(dc, w, py);
+        }
+    }
+    if (!doc.polar && doc.axes) {
+        SelectObject(dc, axisPen);
+        if (axisYVisible) {
+            const int px = mapX(0.0, xmin, xmax, w);
+            MoveToEx(dc, px, 0, nullptr);
+            LineTo(dc, px, h);
+        }
+        if (axisXVisible) {
+            const int py = mapY(0.0, ymin, ymax, h);
+            MoveToEx(dc, 0, py, nullptr);
+            LineTo(dc, w, py);
+        }
+    }
+    if (!doc.polar && doc.ticks) {
+        char label[64];
+        SelectObject(dc, tickPen);
+        for (double x = std::ceil(xmin / sx) * sx; x <= xmax + sx * 1e-6; x += sx) {
+            if (std::fabs(x) < sx * 1e-6)
+                continue;
+            const int px = mapX(x, xmin, xmax, w);
+            int py = axisXVisible ? mapY(0.0, ymin, ymax, h) : h - 1;
+            MoveToEx(dc, px, py - 4, nullptr);
+            LineTo(dc, px, py + 4);
+            std::snprintf(label, sizeof(label), "%.4g", x);
+            TextOutA(dc, px, axisXVisible ? py + 6 : py - 18,
+                     label, int(std::strlen(label)));
+        }
+        SetTextAlign(dc, (axisYVisible ? TA_RIGHT : TA_LEFT) | TA_TOP);
+        for (double y = std::ceil(ymin / sy) * sy; y <= ymax + sy * 1e-6; y += sy) {
+            if (std::fabs(y) < sy * 1e-6)
+                continue;
+            const int py = mapY(y, ymin, ymax, h);
+            int px = axisYVisible ? mapX(0.0, xmin, xmax, w) : 0;
+            MoveToEx(dc, px - 4, py, nullptr);
+            LineTo(dc, px + 4, py);
+            std::snprintf(label, sizeof(label), "%.4g", y);
+            int labelY = py - 7;
+            if (labelY < 1)
+                labelY = 1;
+            if (labelY > h - 14)
+                labelY = h - 14;
+            TextOutA(dc, axisYVisible ? px - 7 : 7, labelY,
+                     label, int(std::strlen(label)));
+        }
+    }
+    SetTextAlign(dc, oldAlign);
+
+    (void)layers;
+    (void)rendering;
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldFont);
+    DeleteObject(gridPen);
+    DeleteObject(axisPen);
+    DeleteObject(tickPen);
+}
+
+struct Dib {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ old = nullptr;
+    void *bits = nullptr;
+    int width = 0, height = 0;
+    HDC screen = nullptr;
+};
+
+bool createDib(HDC screen, int w, int h, Dib &d) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    d.dc = CreateCompatibleDC(screen);
+    if (!d.dc)
+        return false;
+    d.bitmap = CreateDIBSection(d.dc, &bi, DIB_RGB_COLORS, &d.bits, nullptr, 0);
+    if (!d.bitmap || !d.bits) {
+        if (d.bitmap) DeleteObject(d.bitmap);
+        DeleteDC(d.dc);
+        d = Dib{};
+        return false;
+    }
+    d.old = SelectObject(d.dc, d.bitmap);
+    d.width = w;
+    d.height = h;
+    d.screen = screen;
+    return true;
+}
+
+void destroyDib(Dib &d) {
+    if (d.dc) {
+        if (d.old) SelectObject(d.dc, d.old);
+        DeleteDC(d.dc);
+    }
+    if (d.bitmap)
+        DeleteObject(d.bitmap);
+    d = Dib{};
+}
+
+// coverageAlpha: the layer's alpha is a measured coverage fraction (the
+// supersampled export), so every value between 1 and 255 paints, weighted.
+// Without it the alpha is the renderer's verdict (255 proven, 105 undecided)
+// and the preview keeps its hide-the-undecided behaviour.
+void compositeLayers(Dib &d, const GraphDoc &doc, const std::vector<Layer> &layers,
+                     bool coverageAlpha = false) {
+    auto *bits = static_cast<unsigned char *>(d.bits);
+    const bool clipPolar = doc.polar;
+    const PolarProjection proj = computeProjection(doc, d.width, d.height);
+    const int count = d.width * d.height;
+    std::vector<unsigned int> cover(std::size_t(count), 0);
+    std::vector<unsigned int> sumR(std::size_t(count), 0);
+    std::vector<unsigned int> sumG(std::size_t(count), 0);
+    std::vector<unsigned int> sumB(std::size_t(count), 0);
+    for (const Layer &layer : layers) {
+        if (!layer.visible || layer.width != d.width || layer.height != d.height)
+            continue;
+        const unsigned char sr = GetRValue(layer.color);
+        const unsigned char sg = GetGValue(layer.color);
+        const unsigned char sb = GetBValue(layer.color);
+        for (int y = 0; y < d.height; ++y) {
+            const unsigned char *row =
+                layer.rgba.data() + std::size_t(y) * std::size_t(d.width) * 4;
+            for (int x = 0; x < d.width; ++x) {
+                if (clipPolar) {
+                    const double wx = proj.xmin + (double(x) + 0.5) /
+                        double(d.width) * (proj.xmax - proj.xmin);
+                    const double wy = proj.ymax - (double(y) + 0.5) /
+                        double(d.height) * (proj.ymax - proj.ymin);
+                    if (!polarPointAllowed(doc, wx, wy))
+                        continue;
+                }
+                const unsigned char a = row[std::size_t(x) * 4 + 3];
+                if (a == 0)
+                    continue;
+                if (!coverageAlpha && !doc.uncertain && a != 255)
+                    continue;
+                const std::size_t index =
+                    std::size_t(y) * std::size_t(d.width) + std::size_t(x);
+                // The canvas paints both proven and unresolved (uncertain) cells
+                // in the relation colour.  A proven cell gets the full colour;
+                // an unresolved one gets the same colour at partial alpha, so
+                // the grid shows through it and "known" reads differently
+                // from "not yet decided" at a glance.  With the view's
+                // "blend colours" flag (tag 11, set in Sunlight Revealed)
+                // relations are averaged.  Without it (Forest's Edge and most
+                // examples) later relations paint opaquely over earlier ones,
+                // so the ground hides the wave colour underneath instead of
+                // producing a purple overlap.
+                if (coverageAlpha) {
+                    const unsigned int wgt = a;
+                    cover[index] += wgt;
+                    sumR[index] += unsigned(sr) * wgt;
+                    sumG[index] += unsigned(sg) * wgt;
+                    sumB[index] += unsigned(sb) * wgt;
+                } else if (doc.blendColors) {
+                    ++cover[index];
+                    sumR[index] += sr;
+                    sumG[index] += sg;
+                    sumB[index] += sb;
+                } else {
+                    unsigned char *p = bits + index * 4;
+                    if (a == 255) {
+                        p[0] = sb;
+                        p[1] = sg;
+                        p[2] = sr;
+                        p[3] = 255;
+                    } else {
+                        const unsigned int wgt = a;
+                        const unsigned int inv = 255u - wgt;
+                        p[0] = static_cast<unsigned char>(
+                            (unsigned(sb) * wgt + unsigned(p[0]) * inv + 127u) / 255u);
+                        p[1] = static_cast<unsigned char>(
+                            (unsigned(sg) * wgt + unsigned(p[1]) * inv + 127u) / 255u);
+                        p[2] = static_cast<unsigned char>(
+                            (unsigned(sr) * wgt + unsigned(p[2]) * inv + 127u) / 255u);
+                        p[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        const std::size_t index = std::size_t(i);
+        unsigned char *p = bits + index * 4;
+        if (cover[index]) {
+            p[0] = static_cast<unsigned char>(sumB[index] / cover[index]);
+            p[1] = static_cast<unsigned char>(sumG[index] / cover[index]);
+            p[2] = static_cast<unsigned char>(sumR[index] / cover[index]);
+            p[3] = 255;
+        }
+    }
+}
+
+void drawRenderingHint(HDC dc, int w, int h, bool rendering) {
+    if (!rendering)
+        return;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(110, 120, 135));
+    const char *text = "Rendering...";
+    TextOutA(dc, w - 120, 12, text, int(std::strlen(text)));
+}
+
+} // namespace
+
+bool viewBoxForCanvas(const GraphDoc &doc, int width, int height,
+                      double &xmin, double &xmax, double &ymin, double &ymax) {
+    if (width <= 0 || height <= 0)
+        return false;
+    const PolarProjection p = computeProjection(doc, width, height);
+    if (!(p.xmax > p.xmin) || !(p.ymax > p.ymin))
+        return false;
+    xmin = p.xmin;
+    xmax = p.xmax;
+    ymin = p.ymin;
+    ymax = p.ymax;
+    return true;
+}
+
+bool registerGraphCanvasClass(HINSTANCE instance) {
+    WNDCLASSW wc{};
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = GraphCanvas::wndProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32515));
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kCanvasClass;
+    return RegisterClassW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+bool GraphCanvas::create(HWND parent, HINSTANCE instance, GraphDoc *document) {
+    doc = document;
+    hwnd = CreateWindowExW(0, kCanvasClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                           0, 0, 100, 100, parent, nullptr, instance, this);
+    return hwnd != nullptr;
+}
+
+void GraphCanvas::setLayers(std::vector<Layer> &&newLayers) {
+    layers = std::move(newLayers);
+    rendering = false;
+    invalidate();
+}
+
+void GraphCanvas::setRendering(bool value) {
+    rendering = value;
+    invalidate();
+}
+
+void GraphCanvas::invalidate() {
+    if (hwnd)
+        InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void GraphCanvas::notifyViewChanged() {
+    // Synchronous: the parent bumps the render generation immediately, so
+    // queued outputs from an older render cannot touch layer vectors after
+    // this canvas has cleared them during a zoom/pan/resize.
+    if (hwnd && GetParent(hwnd))
+        SendMessageW(GetParent(hwnd), kMsgViewChanged, 0, 0);
+}
+
+void GraphCanvas::zoomAt(int px, int py, double factor) {
+    if (!doc)
+        return;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 1 || h <= 1)
+        return;
+    if (doc->polar) {
+        const double rmax0 = polarRMax(*doc);
+        double rmin0 = polarRMin(*doc, rmax0);
+        const double rmid = (rmin0 + rmax0) * 0.5;
+        const double rhalf = std::max(1e-9, (rmax0 - rmin0) * 0.5 * factor);
+        if (rmid - rhalf < 0.0) {
+            doc->polarRMin = 0.0;
+            doc->polarRMax = rmid + rhalf;
+        } else {
+            doc->polarRMin = rmid - rhalf;
+            doc->polarRMax = rmid + rhalf;
+        }
+        if (!(doc->polarRMax > doc->polarRMin) ||
+            !std::isfinite(doc->polarRMin) || !std::isfinite(doc->polarRMax))
+            return;
+        double start = 0.0, span = 360.0;
+        if (polarThetaScope(*doc, start, span) && span < 360.0 - 1e-9) {
+            double half = std::clamp(span * 0.5 * factor, 0.01, 180.0);
+            const double mid = start + span * 0.5;
+            doc->polarThetaMin = mid - half;
+            doc->polarThetaMax = mid + half;
+        }
+        if (std::hypot(doc->polarRMax, 0.0) > 1e9 ||
+            (doc->polarRMax - doc->polarRMin) < 1e-8)
+            return;
+        layers.clear();
+        invalidate();
+        notifyViewChanged();
+        return;
+    }
+    const double fx = std::clamp(double(px) / double(w), 0.0, 1.0);
+    const double fy = std::clamp(1.0 - double(py) / double(h), 0.0, 1.0);
+    const double x = doc->xmin + fx * (doc->xmax - doc->xmin);
+    const double y = doc->ymin + fy * (doc->ymax - doc->ymin);
+    const double nxmin = x + (doc->xmin - x) * factor;
+    const double nxmax = x + (doc->xmax - x) * factor;
+    const double nymin = y + (doc->ymin - y) * factor;
+    const double nymax = y + (doc->ymax - y) * factor;
+    if (!std::isfinite(nxmin) || !std::isfinite(nxmax) ||
+        !std::isfinite(nymin) || !std::isfinite(nymax))
+        return;
+    const double spanX = nxmax - nxmin;
+    const double spanY = nymax - nymin;
+    if (!(spanX > 1e-8) || !(spanY > 1e-8) ||
+        spanX > 1e9 || spanY > 1e9)
+        return;
+    doc->xmin = nxmin; doc->xmax = nxmax;
+    doc->ymin = nymin; doc->ymax = nymax;
+    layers.clear();
+    invalidate();
+    notifyViewChanged();
+}
+
+void GraphCanvas::paint() {
+    if (!doc)
+        return;
+    PAINTSTRUCT ps{};
+    HDC screen = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    Dib d;
+    if (createDib(screen, w, h, d)) {
+        fillBackground(static_cast<unsigned char *>(d.bits), w, h, doc->background);
+        drawGraph(d.dc, w, h, *doc, layers, rendering);
+        compositeLayers(d, *doc, layers);
+        drawRenderingHint(d.dc, w, h, rendering);
+        BitBlt(screen, 0, 0, w, h, d.dc, 0, 0, SRCCOPY);
+        destroyDib(d);
+    }
+    EndPaint(hwnd, &ps);
+}
+
+LRESULT CALLBACK GraphCanvas::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto *cs = reinterpret_cast<CREATESTRUCTW *>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto *self = reinterpret_cast<GraphCanvas *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self)
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    return self->handle(msg, wp, lp);
+}
+
+LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        paint();
+        return 0;
+    case WM_SIZE:
+        if (layers.empty())
+            invalidate();
+        else
+            notifyViewChanged();
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (doc) {
+            dragging_ = true;
+            dragStart_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            dragXmin_ = doc->xmin; dragXmax_ = doc->xmax;
+            dragYmin_ = doc->ymin; dragYmax_ = doc->ymax;
+            dragPolar_ = doc->polar;
+            if (doc->polar) {
+                const double rmax = polarRMax(*doc);
+                dragRMin_ = polarRMin(*doc, rmax);
+                dragRMax_ = rmax;
+                double start = 0.0, span = 360.0;
+                polarThetaScope(*doc, start, span);
+                dragThetaMin_ = start;
+                dragThetaMax_ = start + span;
+            }
+            notifyViewChanged();
+            SetCapture(hwnd);
+        }
+        return 0;
+    case WM_MOUSEMOVE: {
+        if (!dragging_ && doc && cursorHook) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int w = std::max(1, int(rc.right - rc.left));
+            const int h = std::max(1, int(rc.bottom - rc.top));
+            const double fx = double(GET_X_LPARAM(lp)) / double(w);
+            const double fy = double(GET_Y_LPARAM(lp)) / double(h);
+            if (doc->polar) {
+                const double rmax = polarRMax(*doc);
+                const double rmin = polarRMin(*doc, rmax);
+                double start = 0.0, span = 360.0;
+                polarThetaScope(*doc, start, span);
+                cursorHook(start + fx * span, rmin + fy * (rmax - rmin), true);
+            } else {
+                cursorHook(doc->xmin + fx * (doc->xmax - doc->xmin),
+                           doc->ymax - fy * (doc->ymax - doc->ymin), true);
+            }
+            if (!tracking_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                tracking_ = true;
+            }
+        }
+        if (dragging_ && doc) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int w = std::max(1, int(rc.right - rc.left));
+            const int h = std::max(1, int(rc.bottom - rc.top));
+            const int dx = GET_X_LPARAM(lp) - dragStart_.x;
+            const int dy = GET_Y_LPARAM(lp) - dragStart_.y;
+            const double spanX = dragXmax_ - dragXmin_;
+            const double spanY = dragYmax_ - dragYmin_;
+            const double shiftX = -double(dx) * spanX / w;
+            const double shiftY = double(dy) * spanY / h;
+            if (dragPolar_) {
+                const double rspan = dragRMax_ - dragRMin_;
+                const double shiftR = double(dy) * rspan / double(h);
+                doc->polarRMin = std::max(0.0, dragRMin_ + shiftR);
+                doc->polarRMax = std::max(doc->polarRMin + 1e-8,
+                                          dragRMax_ + shiftR);
+                const double tspan = dragThetaMax_ - dragThetaMin_;
+                if (tspan < 360.0 - 1e-9) {
+                    const double shiftT = -double(dx) * tspan / double(w);
+                    doc->polarThetaMin = dragThetaMin_ + shiftT;
+                    doc->polarThetaMax = dragThetaMax_ + shiftT;
+                }
+                layers.clear();
+                invalidate();
+                notifyViewChanged();
+                return 0;
+            }
+            doc->xmin = dragXmin_ + shiftX;
+            doc->xmax = dragXmax_ + shiftX;
+            doc->ymin = dragYmin_ + shiftY;
+            doc->ymax = dragYmax_ + shiftY;
+            layers.clear();
+            invalidate();
+            notifyViewChanged();
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        tracking_ = false;
+        if (cursorHook)
+            cursorHook(0.0, 0.0, false);
+        return 0;
+    case WM_LBUTTONUP:
+        if (dragging_) {
+            dragging_ = false;
+            ReleaseCapture();
+            notifyViewChanged();
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (doc) {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            zoomAt(pt.x, pt.y, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 0.8 : 1.25);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(dragging_ ? 32646 : 32515)));
+        return TRUE;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
+                     std::vector<unsigned char> &bgra, std::string *error,
+                     RenderSummary *summary) {
+    const int width = settings.width;
+    const int height = settings.height;
+    if (width <= 0 || height <= 0) {
+        if (error) *error = "Invalid image size";
+        return false;
+    }
+    std::vector<Layer> layers;
+    double vxmin = doc.xmin, vxmax = doc.xmax;
+    double vymin = doc.ymin, vymax = doc.ymax;
+    if (settings.useViewBox) {
+        viewBoxForCanvas(doc, width, height, vxmin, vxmax, vymin, vymax);
+    } else {
+        if (!(settings.xmax > settings.xmin) || !(settings.ymax > settings.ymin)) {
+            if (error) *error = "Invalid export range";
+            return false;
+        }
+        vxmin = settings.xmin;
+        vxmax = settings.xmax;
+        vymin = settings.ymin;
+        vymax = settings.ymax;
+    }
+    RenderSummary totals;
+    for (const RelationItem &rel : doc.relations) {
+        if (!rel.visible || rel.expression.empty())
+            continue;
+        Layer layer;
+        layer.width = width;
+        layer.height = height;
+        layer.color = rel.color;
+        layer.visible = rel.visible;
+        layer.rgba.assign(std::size_t(width) * std::size_t(height) * 4, 0);
+        char err[512] = {};
+        char type[64] = {};
+        GqStats stats{};
+        if (!gq_render_ex(rel.expression.c_str(), vxmin, vxmax, vymin, vymax,
+                          width, height, settings.timeoutMs, settings.maxDepth,
+                          settings.antialias,
+                          layer.rgba.data(), int(layer.rgba.size()),
+                          err, int(sizeof(err)), type, int(sizeof(type)), &stats)) {
+            if (error) *error = err;
+            return false;
+        }
+        layers.push_back(std::move(layer));
+        totals.width = width;
+        totals.height = height;
+        totals.antialias = stats.antialias;
+        totals.pixels_true += stats.pixels_true;
+        totals.pixels_partial += stats.pixels_partial;
+        totals.pixels_uncertain += stats.pixels_uncertain;
+        totals.eval_count += stats.eval_count;
+        totals.ms += stats.time_ms;
+        if (stats.max_depth_reached > totals.max_depth_reached)
+            totals.max_depth_reached = stats.max_depth_reached;
+        // Worst outcome wins: one timed-out layer makes the whole file a
+        // promise it cannot keep.
+        if (stats.timed_out)
+            totals.stop_reason = GQ_STOP_TIMEOUT;
+        else if (totals.stop_reason == GQ_STOP_UNKNOWN ||
+                 (totals.stop_reason == GQ_STOP_FRONTIER_EXHAUSTED &&
+                  stats.stop_reason != GQ_STOP_FRONTIER_EXHAUSTED))
+            totals.stop_reason = stats.stop_reason;
+    }
+    totals.stop_text = gq_stop_reason_name(totals.stop_reason);
+    if (summary)
+        *summary = totals;
+    HDC screen = GetDC(nullptr);
+    Dib d;
+    if (!createDib(screen, width, height, d)) {
+        ReleaseDC(nullptr, screen);
+        if (error) *error = "Could not allocate image buffer";
+        return false;
+    }
+    fillBackground(static_cast<unsigned char *>(d.bits), width, height, doc.background);
+    drawGraph(d.dc, width, height, doc, layers, false);
+    compositeLayers(d, doc, layers, true);
+    bgra.resize(std::size_t(width) * std::size_t(height) * 4);
+    std::memcpy(bgra.data(), d.bits, bgra.size());
+    destroyDib(d);
+    ReleaseDC(nullptr, screen);
+    return true;
+}
+
+bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,
+                    const std::string &path, std::string *error,
+                    RenderSummary *summary) {
+    const int width = settings.width;
+    const int height = settings.height;
+    std::vector<unsigned char> bgra;
+    if (!renderGraphBgra(doc, settings, bgra, error, summary))
+        return false;
+    std::vector<unsigned char> rgba(std::size_t(width) * std::size_t(height) * 4);
+    for (int i = 0; i < width * height; ++i) {
+        rgba[std::size_t(i) * 4 + 0] = bgra[std::size_t(i) * 4 + 2];
+        rgba[std::size_t(i) * 4 + 1] = bgra[std::size_t(i) * 4 + 1];
+        rgba[std::size_t(i) * 4 + 2] = bgra[std::size_t(i) * 4 + 0];
+        rgba[std::size_t(i) * 4 + 3] = 255;
+    }
+    if (!gq_write_png(path.c_str(), rgba.data(), width, height)) {
+        if (error) *error = "Could not write PNG";
+        return false;
+    }
+    return true;
+}
+
+bool renderGraphBgra(const GraphDoc &doc, int width, int height, int timeoutMs,
+                     std::vector<unsigned char> &bgra, std::string *error) {
+    RenderSettings settings;
+    settings.useViewBox = true;
+    settings.width = width;
+    settings.height = height;
+    settings.timeoutMs = timeoutMs;
+    return renderGraphBgra(doc, settings, bgra, error);
+}
+
+bool exportGraphPng(const GraphDoc &doc, const std::string &path,
+                    int width, int height, int timeoutMs, std::string *error) {
+    RenderSettings settings;
+    settings.useViewBox = true;
+    settings.width = width;
+    settings.height = height;
+    settings.timeoutMs = timeoutMs;
+    return exportGraphPng(doc, settings, path, error);
+}

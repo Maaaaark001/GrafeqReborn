@@ -1,0 +1,39 @@
+{
+    "format": "gqjson",
+    "version": 1,
+    "view": {
+        "xmin": -7.5,
+        "xmax": 7.5,
+        "ymin": -5.5,
+        "ymax": 5.5
+    },
+    "display": {
+        "grid": false,
+        "axes": false,
+        "ticks": false,
+        "uncertain": true,
+        "background": "#ffffff"
+    },
+    "relations": [
+        {
+            "expression": "sin(x)*sin(y) >= cos(x)+cos(y)",
+            "color": "#db2777",
+            "visible": true
+        },
+        {
+            "expression": "abs(x) + abs(y) < 4",
+            "color": "#fbbf24",
+            "visible": true
+        },
+        {
+            "expression": "x^2 + y^2 = 25",
+            "color": "#0d9488",
+            "visible": true
+        },
+        {
+            "expression": "y = sin(x)",
+            "color": "#2563eb",
+            "visible": true
+        }
+    ]
+}

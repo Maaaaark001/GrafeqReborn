@@ -1,0 +1,182 @@
+#pragma once
+
+#include <flint/arb.h>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace gq {
+
+constexpr slong kPrec = 80;
+
+enum class Domain { Empty, Partial, Full };
+
+// A ball/interval together with whether the expression is defined on the
+// whole input box.  Empty means undefined everywhere; Partial means defined
+// on only part of the box (so boolean comparisons return Unknown).
+struct Eval {
+    arb_t v;
+    Domain dom = Domain::Full;
+
+    Eval();
+    ~Eval();
+    Eval(const Eval &other);
+    Eval(Eval &&other) noexcept;
+    Eval &operator=(const Eval &other);
+    Eval &operator=(Eval &&other) noexcept;
+};
+
+enum class NodeKind {
+    Number, Pi, E, Var, Param, Inf,
+    Set,
+    Add, Sub, Mul, Div, Pow, Neg,
+    Abs, Sqrt, Exp, Log, Log10,
+    Log2, Root, Gcd, Lcm,
+    Sin, Cos, Tan, Cot, Sec, Csc,
+    SinQ, CosQ, SinD, CosD,
+    Asin, Acos, Atan, Atan2,
+    MultiInv,
+    Sinh, Cosh, Tanh, Asinh, Acosh, Atanh,
+    Floor, Ceil, Round, RoundDown, Trunc, Sign, Min, Max, MinN, MaxN, Mod, Sinc, Gamma,
+    If,
+    Eq, Ne, Lt, Le, Gt, Ge, And, Or, Not, True, False
+};
+
+enum class Var { X, Y, R, Theta };
+
+struct Expr {
+    NodeKind kind = NodeKind::Number;
+    double number = 0.0;
+    Var var = Var::X;
+    std::string paramName;
+    std::vector<std::shared_ptr<Expr>> args;
+    // Index of this node in the evaluator's per-box cache, assigned by the
+    // parser to subtrees that are reached more than once after
+    // hash-consing.  -1 means "not shared, evaluate every time".
+    int shareId = -1;
+};
+
+struct Relation {
+    std::shared_ptr<Expr> root;
+};
+
+struct ParseError {
+    int pos = 0;
+    std::string message;
+};
+
+// The compatibility function-application binding rules are not standard
+// mathematics: a power written after a trigonometric call belongs to its
+// argument (sin(x)^2 = sin(x^2)), whereas ordinary parsers read (sin x)^2.
+enum class BindingMode { Compat, Normal };
+void setBindingMode(BindingMode mode);
+BindingMode getBindingMode();
+
+bool parseRelation(const std::string &source, Relation &out, ParseError &err);
+
+struct Box {
+    double x0 = 0.0, x1 = 0.0;
+    double y0 = 0.0, y1 = 0.0;
+};
+
+// Why refinement stopped.  "99.9 % resolved" on its own cannot tell a user
+// whether the leftovers are undecidable or merely unaffordable, so the
+// renderer records the actual cause and callers report it.
+enum class StopReason {
+    Unknown = 0,
+    TargetReached,     // the requested coverage was reached
+    FrontierExhausted, // every box was decided; nothing is left to refine
+    LeafLimit,         // boxes shrank to one pixel and still straddle a boundary
+    DepthCap,          // max_depth stopped refinement with undecided boxes left
+    Timeout,
+    Cancelled,
+};
+const char *stopReasonName(StopReason reason);
+
+struct RenderOptions {
+    double xmin = -10.0, xmax = 10.0, ymin = -10.0, ymax = 10.0;
+    int width = 640;
+    int height = 640;
+    int timeout_ms = 4000;
+    int max_depth = 16;
+    // Compatibility colour model: a pixel that merely *contains* a solution (a
+    // curve point, proven by centre sampling or the intermediate value
+    // theorem) is undecided and drawn red, not black.  Off by
+    // default so proven curves stay crisp black.
+    bool curve_pixels_uncertain = false;
+    // Supersampling factor for high-precision export.  1 = one sample per
+    // output pixel.  Above 1 the relation is rendered at width*antialias and
+    // box filtered back down, so an edge pixel carries a measured coverage
+    // fraction instead of a binary guess.
+    int antialias = 1;
+    // A one-pixel box is decided from its centre (plus the IVT test), which
+    // misses features thinner than the pixel.  With this on, four quarter
+    // points back the centre up, so a hairline the curve merely touches is
+    // drawn instead of dropped.  Measured against a 3x supersampled coverage
+    // ground truth this over-inks dense patterns by ~10 % (a 1-px curve is
+    // only ~1/3 covered), so it is off by default and left as an option for
+    // callers that prefer unbroken curves over a thin, faithful edge.  The
+    // supersampled export always turns it off: its sub-samples already cover
+    // the pixel.
+    bool leaf_refine = false;
+    // Draw undecided pixels at their measured coverage instead of a flat tint,
+    // so preview edges antialias themselves.  Off for export renders.
+    bool preview_antialias = true;
+    // Copy the per-pixel verdicts into RenderResult::state.  Only the
+    // supersampled export needs it, and it costs width*height bytes.
+    bool keep_state = false;
+    // Optional cooperative cancellation hook used by progressive rendering.
+    std::function<bool()> cancelled;
+};
+
+struct RenderResult {
+    std::vector<unsigned char> rgba;
+    int width = 0;
+    int height = 0;
+    int pixels_true = 0;
+    int pixels_uncertain = 0;
+    int pixels_complete = 0;
+    int pixels_partial = 0; // antialiased edge pixels (0 < coverage < 1)
+    bool complete = false;
+    bool timed_out = false;
+    StopReason stop_reason = StopReason::Unknown;
+    int max_depth_reached = 0;
+    int antialias_applied = 1; // supersampling factor that produced this image
+    // Per-pixel verdicts (0 = false, 1 = true, 2 = undecided), same size as
+    // width*height.  Kept so a supersampled export can box filter its
+    // sub-samples instead of guessing a coverage from the alpha channel.
+    std::vector<unsigned char> state;
+    double time_ms = 0.0;
+    unsigned long long eval_count = 0;
+    std::string type;
+};
+
+typedef bool (*RenderProgressFn)(const RenderResult &result, void *user);
+
+bool renderRelation(const Relation &rel, const RenderOptions &opts, RenderResult &out);
+
+/* Progressive renderer: refines the whole image in breadth-first quadtree
+   passes and invokes progress after each complete pass.  target_percent is the
+   percentage of pixels that must be resolved (true or false); unresolved
+   pixels remain visible as uncertain.  timeout_ms < 0 means no time limit. */
+bool renderRelationProgressive(const Relation &rel, const RenderOptions &opts,
+                               double target_percent,
+                               RenderProgressFn progress, void *user,
+                               RenderResult &out);
+
+// ---- evaluator (also used by the renderer's point-sampling code) ----
+Eval evalArith(const Expr &e, const Box &box);
+enum class Tri { False, Unknown, True };
+Tri evalBool(const Expr &e, const Box &box);
+bool exprIsBoolean(const Expr &e);
+bool exprContinuous(const Expr &e);
+bool exprContinuousOnBox(const Expr &e, const Box &box);
+std::string relationTypeName(const Relation &r);
+double arbMidDouble(const arb_t x);
+void arbBounds(const arb_t x, double *lo, double *hi);
+
+} // namespace gq
