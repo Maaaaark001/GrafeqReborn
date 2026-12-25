@@ -52,10 +52,21 @@ long long rowCost(const std::vector<unsigned char> &row) {
 
 } // namespace
 
-extern "C" int gq_write_png(const char *path, const unsigned char *rgba,
-                            int width, int height) {
+const char *gq_png_result_name(int result) {
+    switch (result) {
+    case GQ_PNG_OK: return "ok";
+    case GQ_PNG_INVALID_ARGUMENT: return "invalid image or size";
+    case GQ_PNG_COMPRESSION_FAILED: return "PNG compression failed";
+    case GQ_PNG_OPEN_FAILED: return "could not open the file for writing";
+    case GQ_PNG_WRITE_FAILED: return "could not write the file";
+    default: return "unknown PNG error";
+    }
+}
+
+extern "C" int gq_write_png_ex(const char *path, const unsigned char *rgba,
+                               int width, int height) {
     if (!path || !rgba || width <= 0 || height <= 0)
-        return 0;
+        return GQ_PNG_INVALID_ARGUMENT;
     const std::size_t pixels = static_cast<std::size_t>(width) *
                                static_cast<std::size_t>(height);
     bool opaque = true;
@@ -120,7 +131,7 @@ extern "C" int gq_write_png(const char *path, const unsigned char *rgba,
     std::vector<unsigned char> compressed(compressedSize);
     if (compress2(compressed.data(), &compressedSize, raw.data(),
                   static_cast<uLong>(raw.size()), Z_DEFAULT_COMPRESSION) != Z_OK)
-        return 0;
+        return GQ_PNG_COMPRESSION_FAILED;
     compressed.resize(compressedSize);
 
     std::vector<unsigned char> out;
@@ -147,8 +158,13 @@ extern "C" int gq_write_png(const char *path, const unsigned char *rgba,
 
     std::FILE *f = gq_fopen_utf8(path, "wb");
     if (!f)
-        return 0;
+        return GQ_PNG_OPEN_FAILED;
     const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
     std::fclose(f);
-    return ok ? 1 : 0;
+    return ok ? GQ_PNG_OK : GQ_PNG_WRITE_FAILED;
+}
+
+extern "C" int gq_write_png(const char *path, const unsigned char *rgba,
+                            int width, int height) {
+    return gq_write_png_ex(path, rgba, width, height) == GQ_PNG_OK ? 1 : 0;
 }

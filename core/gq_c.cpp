@@ -16,6 +16,15 @@ void copyText(const std::string &text, char *buf, int size) {
     buf[n] = '\0';
 }
 
+// Reason for the last failure on this thread; gq_last_error() reads it.
+// Thread-local because a caller may render on several threads at once.
+thread_local int gLastError = GQ_OK;
+
+void fail(int code, const std::string &text, char *buf, int size) {
+    gLastError = code;
+    copyText(text, buf, size);
+}
+
 } // namespace
 
 extern "C" {
@@ -32,18 +41,19 @@ int gq_get_binding_mode(void) {
 int gq_parse(const char *relation,
              char *errbuf, int errbuf_size,
              char *typebuf, int typebuf_size) {
+    gLastError = GQ_OK;
     if (errbuf && errbuf_size > 0)
         errbuf[0] = '\0';
     if (typebuf && typebuf_size > 0)
         typebuf[0] = '\0';
     if (!relation) {
-        copyText("missing relation", errbuf, errbuf_size);
+        fail(GQ_ERR_INVALID_ARGUMENT, "missing relation", errbuf, errbuf_size);
         return 0;
     }
     gq::Relation rel;
     gq::ParseError err;
     if (!gq::parseRelation(relation, rel, err)) {
-        copyText(err.message, errbuf, errbuf_size);
+        fail(GQ_ERR_PARSE, err.message, errbuf, errbuf_size);
         return 0;
     }
     copyText(gq::relationTypeName(rel), typebuf, typebuf_size);
@@ -98,6 +108,22 @@ int gq_abi_version(void) {
     return GQ_ABI_VERSION;
 }
 
+int gq_last_error(void) {
+    return gLastError;
+}
+
+const char *gq_strerror(int code) {
+    switch (code) {
+    case GQ_OK: return "no error";
+    case GQ_ERR_INVALID_ARGUMENT: return "invalid argument";
+    case GQ_ERR_PARSE: return "relation could not be parsed";
+    case GQ_ERR_RENDER: return "rendering failed";
+    case GQ_ERR_OUTPUT_TOO_SMALL: return "output buffer too small";
+    case GQ_ERR_UNSUPPORTED: return "feature not available on this machine";
+    }
+    return "unknown error";
+}
+
 static int renderCommon(const char *relation,
               double xmin, double xmax, double ymin, double ymax,
               int width, int height, int timeout_ms, int max_depth,
@@ -108,19 +134,20 @@ static int renderCommon(const char *relation,
               GqStats *stats,
               GqCancelCallback cancel_cb = nullptr,
               void *cancel_user = nullptr) {
+    gLastError = GQ_OK;
     if (errbuf && errbuf_size > 0)
         errbuf[0] = '\0';
     if (typebuf && typebuf_size > 0)
         typebuf[0] = '\0';
     clearStats(stats);
     if (!relation) {
-        copyText("missing relation", errbuf, errbuf_size);
+        fail(GQ_ERR_INVALID_ARGUMENT, "missing relation", errbuf, errbuf_size);
         return 0;
     }
     gq::Relation rel;
     gq::ParseError err;
     if (!gq::parseRelation(relation, rel, err)) {
-        copyText(err.message, errbuf, errbuf_size);
+        fail(GQ_ERR_PARSE, err.message, errbuf, errbuf_size);
         return 0;
     }
     gq::RenderOptions opts;
@@ -143,12 +170,12 @@ static int renderCommon(const char *relation,
     }
     gq::RenderResult res;
     if (!gq::renderRelation(rel, opts, res)) {
-        copyText("rendering failed", errbuf, errbuf_size);
+        fail(GQ_ERR_RENDER, "rendering failed", errbuf, errbuf_size);
         return 0;
     }
     const size_t need = size_t(res.width) * size_t(res.height) * 4;
     if (!rgba_out || rgba_size < int(need)) {
-        copyText("output buffer too small", errbuf, errbuf_size);
+        fail(GQ_ERR_OUTPUT_TOO_SMALL, "output buffer too small", errbuf, errbuf_size);
         return 0;
     }
     std::memcpy(rgba_out, res.rgba.data(), need);
@@ -167,19 +194,20 @@ static int renderProgressiveCommon(const char *relation,
                           char *errbuf, int errbuf_size,
                           char *typebuf, int typebuf_size,
                           GqStats *stats) {
+    gLastError = GQ_OK;
     if (errbuf && errbuf_size > 0)
         errbuf[0] = '\0';
     if (typebuf && typebuf_size > 0)
         typebuf[0] = '\0';
     clearStats(stats);
     if (!relation) {
-        copyText("missing relation", errbuf, errbuf_size);
+        fail(GQ_ERR_INVALID_ARGUMENT, "missing relation", errbuf, errbuf_size);
         return 0;
     }
     gq::Relation rel;
     gq::ParseError err;
     if (!gq::parseRelation(relation, rel, err)) {
-        copyText(err.message, errbuf, errbuf_size);
+        fail(GQ_ERR_PARSE, err.message, errbuf, errbuf_size);
         return 0;
     }
     gq::RenderOptions opts;
@@ -198,7 +226,7 @@ static int renderProgressiveCommon(const char *relation,
     }
     const size_t need = size_t(width) * size_t(height) * 4;
     if (rgba_out && rgba_size < int(need)) {
-        copyText("output buffer too small", errbuf, errbuf_size);
+        fail(GQ_ERR_OUTPUT_TOO_SMALL, "output buffer too small", errbuf, errbuf_size);
         return 0;
     }
     struct CallbackCtx {
@@ -238,7 +266,7 @@ static int renderProgressiveCommon(const char *relation,
     };
     gq::RenderResult res;
     if (!gq::renderRelationProgressive(rel, opts, target_percent, progress, &ctx, res)) {
-        copyText("rendering failed", errbuf, errbuf_size);
+        fail(GQ_ERR_RENDER, "rendering failed", errbuf, errbuf_size);
         return 0;
     }
     if (rgba_out) {
@@ -353,17 +381,18 @@ int gq_gpu_preview(const char *relation,
                    unsigned char *state_out, int state_size,
                    char *errbuf, int errbuf_size,
                    GqGpuPreviewStats *stats) {
+    gLastError = GQ_OK;
     if (errbuf && errbuf_size > 0)
         errbuf[0] = '\0';
     if (!relation || !state_out || width <= 0 || height <= 0 ||
         state_size < width * height) {
-        copyText("invalid gpu preview buffer", errbuf, errbuf_size);
+        fail(GQ_ERR_INVALID_ARGUMENT, "invalid gpu preview buffer", errbuf, errbuf_size);
         return 0;
     }
     gq::Relation rel;
     gq::ParseError perr;
     if (!gq::parseRelation(relation, rel, perr)) {
-        copyText(perr.message, errbuf, errbuf_size);
+        fail(GQ_ERR_PARSE, perr.message, errbuf, errbuf_size);
         return 0;
     }
     gq::GpuPreviewOptions opts;
@@ -371,7 +400,7 @@ int gq_gpu_preview(const char *relation,
     opts.width = width; opts.height = height;
     gq::GpuPreviewResult res;
     if (!gq::gpuPreview(rel, opts, res)) {
-        copyText(res.error, errbuf, errbuf_size);
+        fail(GQ_ERR_UNSUPPORTED, res.error, errbuf, errbuf_size);
         return 0;
     }
     std::memcpy(state_out, res.state.data(), res.state.size());

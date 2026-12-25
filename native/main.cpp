@@ -1234,6 +1234,13 @@ void choosePageSetup() {
         g.printMarginInches = dlg.margin;
 }
 
+// Schema version written by saveJson and accepted by loadJson.  Bump it when a
+// field changes meaning and add the matching `version >= N` gate in
+// loadJson(): a document from a newer schema is refused instead of being read
+// under the current field names, where the numbers would look plausible and be
+// wrong.
+constexpr int kDocumentVersion = 1;
+
 bool saveJson(const std::string &path) {
     std::ostringstream out;
     // Round-trip every double exactly: the default 6 significant digits
@@ -1243,7 +1250,7 @@ bool saveJson(const std::string &path) {
     out << std::setprecision(17);
     out << "{\n"
         << "    \"format\": \"gqjson\",\n"
-        << "    \"version\": 1,\n"
+        << "    \"version\": " << kDocumentVersion << ",\n"
         << "    \"view\": {\n"
         << "        \"xmin\": " << g.doc.xmin << ",\n"
         << "        \"xmax\": " << g.doc.xmax << ",\n"
@@ -1292,6 +1299,32 @@ bool loadJson(const std::string &path, std::string &error) {
     mj::Value root;
     if (!mj::parse(text, root, &error))
         return false;
+    // Gate on the schema before reading a single field.  A file written by a
+    // newer build (or by another tool) must not be reinterpreted silently.
+    if (const mj::Value *fmt = root.find("format");
+        fmt && fmt->isString() && fmt->string != "gqjson") {
+        error = "Not a GrafEq Reborn document (format \"" + fmt->string + "\")";
+        return false;
+    }
+    int version = 1;
+    if (const mj::Value *v = root.find("version")) {
+        if (!v->isNumber() || !std::isfinite(v->number) ||
+            std::floor(v->number) != v->number) {
+            error = "Invalid document version";
+            return false;
+        }
+        if (v->number < 1 || v->number > kDocumentVersion) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%.17g", v->number);
+            error = std::string("Unsupported document version ") + buf +
+                    " (this build reads version 1)";
+            return false;
+        }
+        version = static_cast<int>(v->number);
+    }
+    // Every field read below belongs to version 1.  A future field needs an
+    // explicit `version >= 2` gate here, not a bare name lookup.
+    (void)version;
     GraphDoc doc;
     if (const mj::Value *view = root.find("view"); view && view->isObject()) {
         auto readBound = [&](const char *name, double &target) {
@@ -3015,6 +3048,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     std::wstring exportPath;
     std::wstring exportReportPath;
     std::wstring gqsSavePath;
+    std::wstring jsonSavePath;
     int exportWidth = 1600;
     int exportHeight = 1200;
     int exportDepth = 16;
@@ -3054,6 +3088,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             }
             else if (arg == L"--save-gqs" && i + 1 < argc)
                 gqsSavePath = argv[++i];
+            else if (arg == L"--save-json" && i + 1 < argc)
+                jsonSavePath = argv[++i];
             else if (arg == L"--print-view")
                 printView = true;
             else if (arg == L"--export-range") {
@@ -3082,7 +3118,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                      "usage: GrafeqReborn.exe [file.gqjson|file.gqs] --export out.png "
                      "[--export-range xmin xmax ymin ymax] [--width w] [--height h] "
                      "[--export-depth d] [--export-aa n] [--export-timeout ms] "
-                     "[--export-report path] | --save-gqs out.gqs | --print-view\n");
+                     "[--export-report path] | --save-gqs out.gqs | "
+                     "--save-json out.gqjson | --print-view\n");
         return 2;
     }
 
@@ -3134,7 +3171,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     };
     g.accel = CreateAcceleratorTableW(accels, int(sizeof(accels) / sizeof(accels[0])));
     const bool headless =
-        !exportPath.empty() || !gqsSavePath.empty() || printView;
+        !exportPath.empty() || !gqsSavePath.empty() || !jsonSavePath.empty() ||
+        printView;
     ShowWindow(hwnd, headless ? SW_HIDE : show);
     UpdateWindow(hwnd);
     // New documents use standard binding; loadJson() overrides this from the
@@ -3147,6 +3185,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                             ? openGqs(toUtf8(openPath), error)
                             : loadJson(toUtf8(openPath), error);
         if (!ok) {
+            // A headless run has no window to show the reason in, so the
+            // diagnostic goes to stderr and the exit code stays 1.
+            std::fprintf(stderr, "could not open %s: %s\n",
+                         toUtf8(openPath).c_str(), error.c_str());
             if (headless) {
                 DestroyWindow(hwnd);
                 return 1;
@@ -3162,6 +3204,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                     g.doc.ymin, g.doc.ymax);
         DestroyWindow(hwnd);
         return 0;
+    }
+    if (!jsonSavePath.empty()) {
+        // Headless round trip: lets the test suite and scripts read a
+        // document, save it again and compare what came out.
+        const bool ok = saveJson(toUtf8(jsonSavePath));
+        if (!ok)
+            std::fprintf(stderr, "could not write json: %s\n",
+                         toUtf8(jsonSavePath).c_str());
+        DestroyWindow(hwnd);
+        return ok ? 0 : 1;
     }
     if (!gqsSavePath.empty()) {
         std::string error;

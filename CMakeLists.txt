@@ -342,12 +342,18 @@ if(BUILD_TESTING)
   add_test(NAME check_binding
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_binding.py
                    $<TARGET_FILE:gqcli> $<TARGET_FILE:GrafeqReborn>)
-  add_test(NAME check_polar
-           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_polar.py
-                   $<TARGET_FILE:GrafeqReborn>)
-  add_test(NAME check_gqs
-           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_gqs.py
-                   $<TARGET_FILE:GrafeqReborn>)
+  # Scripts that drive the GUI executable headlessly: each one takes the
+  # executable path as its only argument.
+  set(GQ_GUI_TESTS
+    check_polar
+    check_gqs
+    check_json
+  )
+  foreach(t IN LISTS GQ_GUI_TESTS)
+    add_test(NAME ${t}
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/${t}.py
+                     $<TARGET_FILE:GrafeqReborn>)
+  endforeach()
   if(GQ_FLINT_STATIC)
     add_test(NAME check_runtime
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_runtime.py

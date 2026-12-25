@@ -35,6 +35,8 @@ int main(void) {
                        err, (int)sizeof err, type, (int)sizeof type, &stats);
     check(!ok, "undersized buffer rejected");
     check(err[0] != 0, "error text filled in");
+    check(gq_last_error() == GQ_ERR_OUTPUT_TOO_SMALL,
+          "error code: output too small");
 
     /* struct_size == 0 means "current size". */
     GqStats s2;
@@ -42,6 +44,7 @@ int main(void) {
     ok = gq_render("y=x", -1, 1, -1, 1, 4, 4, 1000, buf, (int)sizeof buf,
                    err, (int)sizeof err, type, (int)sizeof type, &s2);
     check(ok, "zero struct_size accepted");
+    check(gq_last_error() == GQ_OK, "success resets the error code");
     check(s2.struct_size == (int)sizeof(GqStats), "struct_size reported");
     check(s2.complete != 0, "tiny render completes");
 
@@ -64,6 +67,18 @@ int main(void) {
     ok = gq_render(NULL, -1, 1, -1, 1, 4, 4, 1000, buf, (int)sizeof buf,
                    err, (int)sizeof err, type, (int)sizeof type, &stats);
     check(!ok, "null relation rejected");
+    check(gq_last_error() == GQ_ERR_INVALID_ARGUMENT,
+          "error code: invalid argument");
+
+    /* A relation that does not parse reports GQ_ERR_PARSE, and the codes have
+       printable names. */
+    ok = gq_render("y=", -1, 1, -1, 1, 4, 4, 1000, buf, (int)sizeof buf,
+                   err, (int)sizeof err, type, (int)sizeof type, &stats);
+    check(!ok, "bad expression rejected");
+    check(gq_last_error() == GQ_ERR_PARSE, "error code: parse");
+    check(gq_strerror(GQ_ERR_PARSE) != NULL && gq_strerror(GQ_ERR_PARSE)[0] != 0,
+          "error codes have names");
+    check(gq_strerror(12345) != NULL, "unknown code has a name");
 
     printf("%d/%d abi checks passed\n", passed, checks);
     return passed == checks ? 0 : 1;

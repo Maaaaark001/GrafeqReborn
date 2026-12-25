@@ -14,7 +14,9 @@ extern "C" {
    - gq_abi_version() reports the layout this binary was built with.
    - Calls are independent unless stated otherwise; the only process-wide
      state is the binding mode (gq_set_binding_mode) and the GPU cache. */
-#define GQ_ABI_VERSION 2
+/* 3: added the GqError codes and gq_last_error().  Purely additive: no
+   existing signature changed, so a version-2 caller keeps working. */
+#define GQ_ABI_VERSION 3
 int gq_abi_version(void);
 
 typedef struct GqStats {
@@ -169,6 +171,21 @@ int gq_gpu_preview(const char *relation,
                    unsigned char *state_out, int state_size,
                    char *errbuf, int errbuf_size,
                    GqGpuPreviewStats *stats);
+
+/* Error codes.  A call that fails returns 0 and leaves a human-readable
+   sentence in `errbuf`; gq_last_error() reports the machine-readable reason
+   so a caller can branch on the kind of failure instead of matching text.
+   The value is per-thread and every successful call resets it to GQ_OK. */
+enum GqError {
+    GQ_OK = 0,
+    GQ_ERR_INVALID_ARGUMENT,  /* missing relation, bad pointer, bad size */
+    GQ_ERR_PARSE,             /* the expression did not parse */
+    GQ_ERR_RENDER,            /* the renderer failed or was cancelled */
+    GQ_ERR_OUTPUT_TOO_SMALL,  /* rgba_out cannot hold width*height*4 */
+    GQ_ERR_UNSUPPORTED,       /* the requested feature is unavailable here */
+};
+int gq_last_error(void);
+const char *gq_strerror(int code);
 
 const char *gq_version(void);
 
