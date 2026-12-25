@@ -7,7 +7,7 @@ always proven) and then by cost/benefit. Every item names a file:line.
 ## Status after the 2026-12-26 fix round
 
 The items below were fixed and are covered by `ctest` (three native tests plus
-ten end-to-end checks, see README):
+eleven end-to-end checks, see README):
 
 - **P0-1** AA export no longer paints undecided sub-samples; `pixels_true`
   counts only proven coverage, and the applied AA level is reported.
@@ -47,6 +47,10 @@ ten end-to-end checks, see README):
 - **P3-1** the status strip shows pointer coordinates.
 - **P3-7 / M2** `WM_DPICHANGED` re-creates the fonts and re-lays out the
   controls for the new monitor scale.
+- **P3-6** `gqcli` is scriptable: `--bind normal|compat` selects the
+  binding per run, `--json` prints one machine-readable stats object
+  (or `{"ok":false,"error":...}`) and the subcommands are documented
+  in the README; `tools/check_binding.py` covers all of it.
 - Printing renders on a cancellable worker thread and uses the printable
   area's aspect ratio instead of a fixed 4:3.
 - **P2-4 (partly)** failures now carry a machine-readable `GqError` from the
@@ -67,7 +71,7 @@ Still open (not addressed in this round): **P1-6** whole-frame re-render on
 every edit, **P2-1** splitting
 `native/main.cpp`, **P2-2** unifying the three render front-ends, **P2-4**
 structured diagnostics in the GUI, and the **P3** product items
-(per-relation styling, animation, scriptable CLI).  The numeric
+(per-relation styling, animation).  The numeric
 gaps (gamma/root edge cases beyond the four fixed here, precision escalation
 for ill-conditioned boxes, exact gcd for real intervals) remain as described
 below.
@@ -218,8 +222,8 @@ resource (`CMakeLists.txt:140-149`). A fully static FLINT variant exists
 
 ### What `tools/check_*.py` covers
 
-The suite now has eleven CTest entries: two compiled tests (`test_abi`,
-`test_polar_zoom`) and the scripts below.  `check_soundness.py` asserts the
+The suite now has fourteen CTest entries: three compiled tests (`test_abi`,
+`test_polar_zoom`, `test_fastdiff`) and the scripts below.  `check_soundness.py` asserts the
 soundness invariants, the AA coverage accounting and the timeout path;
 `check_gqs.py` covers the classic `.gqs` round trip and imports every
 installed classic graph when one is present.  `check_wheel_stress.py` and
@@ -624,11 +628,13 @@ provenance is only a picture; this is cheap and uniquely valuable for this tool.
 A slider over one named constant with the GPU preview as the scrub surface and the rigorous
 renderer settling the final frame. Depends on P1-6 for it to feel interactive. Effort **L**.
 
-### P3-6 — scriptable CLI (M)
+### P3-6 — scriptable CLI (M) — done
 
-`core/cli.cpp` already has subcommands; document them in the README, add `--json` output for
-`GqStats` (so the check scripts stop parsing text), and add `--bind normal|compat` (P0-5).
-Effort **S/M**.
+`core/cli.cpp` takes `--bind normal|compat` on `render`, `render-aa` and `progress`, so a
+script no longer has to set `GQ_BINDING_MODE`, and `--json` prints one machine-readable
+`GqStats` object on stdout (`{"ok":false,"error":...}` on failure), so the check scripts
+stop scraping text.  The subcommands and both flags are documented in the README, and
+`tools/check_binding.py` (CTest `check_binding`, 20 checks) covers them.
 
 ### P3-7 — per-monitor DPI and high-contrast themes (S)
 

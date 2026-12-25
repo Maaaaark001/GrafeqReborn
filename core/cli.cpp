@@ -16,16 +16,19 @@ namespace {
 void usage() {
     std::cerr << "usage:\n"
               << "  gqcli parse <relation>\n"
-              << "  gqcli render <relation> <out.png> [xmin xmax ymin ymax width height timeout_ms]\n"
+              << "  gqcli render <relation> <out.png> [xmin xmax ymin ymax width height timeout_ms] [--json]\n"
               << "  gqcli render-aa <relation> <out.png> [--range x0 x1 y0 y1] [--size w h]\n"
-              << "                   [--timeout ms] [--depth d] [--aa 1..4] [--alpha-raw file]\n"
-              << "  gqcli progress <relation> [xmin xmax ymin ymax width height target_percent]\n"
+              << "                   [--timeout ms] [--depth d] [--aa 1..4] [--alpha-raw file] [--json]\n"
+              << "  gqcli progress <relation> [xmin xmax ymin ymax width height target_percent] [--json]\n"
               << "  gqcli gpu-preview <relation> <out.png> [xmin xmax ymin ymax width height]\n"
-              << "  gqcli gpu-info\n";
+              << "  gqcli gpu-info\n"
+              << "every render command accepts --bind normal|compat (default normal);\n"
+              << "--json prints one JSON object instead of key=value text.\n";
 }
 
 struct ProgressPrint {
     int pass = 0;
+    bool json = false;
 };
 
 int printProgress(const unsigned char *, int width, int height,
@@ -35,13 +38,27 @@ int printProgress(const unsigned char *, int width, int height,
     const long long total = static_cast<long long>(width) * height;
     const double coverage = total > 0
         ? 100.0 * double(total - stats->pixels_uncertain) / double(total) : 100.0;
-    std::cout << "pass=" << ctx->pass << " coverage=" << coverage
-              << " true=" << stats->pixels_true
-              << " uncertain=" << stats->pixels_uncertain
-              << " complete=" << stats->complete
-              << " timed_out=" << stats->timed_out
-              << " evals=" << stats->eval_count
-              << " ms=" << stats->time_ms << "\n";
+    if (ctx->json) {
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"pass\":%d,\"coverage\":%.3f,\"true\":%d,"
+                      "\"uncertain\":%d,\"complete\":%s,\"timed_out\":%s,"
+                      "\"evals\":%llu,\"ms\":%.3f}",
+                      ctx->pass, coverage, stats->pixels_true,
+                      stats->pixels_uncertain,
+                      stats->complete ? "true" : "false",
+                      stats->timed_out ? "true" : "false",
+                      stats->eval_count, stats->time_ms);
+        std::cout << buf << "\n";
+    } else {
+        std::cout << "pass=" << ctx->pass << " coverage=" << coverage
+                  << " true=" << stats->pixels_true
+                  << " uncertain=" << stats->pixels_uncertain
+                  << " complete=" << stats->complete
+                  << " timed_out=" << stats->timed_out
+                  << " evals=" << stats->eval_count
+                  << " ms=" << stats->time_ms << "\n";
+    }
     return 1;
 }
 
@@ -92,11 +109,92 @@ int writePngWithProvenance(const char *path,
                              int(p.keyPtrs.size()));
 }
 
+std::string jsonQuote(const std::string &s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof(b), "\\u%04x", c);
+                out += b;
+            } else {
+                out += char(c);
+            }
+        }
+    }
+    out += "\"";
+    return out;
+}
+
+std::string statsJson(const char *type, const GqStats &s, int width,
+                       int height, double xmin, double xmax, double ymin,
+                       double ymax) {
+    char b[768];
+    std::snprintf(b, sizeof(b),
+                  "{\"ok\":true,\"type\":%s,\"width\":%d,\"height\":%d,"
+                  "\"xmin\":%.17g,\"xmax\":%.17g,\"ymin\":%.17g,"
+                  "\"ymax\":%.17g,\"aa\":%d,\"depth\":%d,\"true\":%d,"
+                  "\"partial\":%d,\"uncertain\":%d,\"complete\":%s,"
+                  "\"timed_out\":%s,\"stop\":%s,\"evals\":%llu,"
+                  "\"ms\":%.3f}",
+                  jsonQuote(type).c_str(), width, height, xmin, xmax, ymin,
+                  ymax, s.antialias, s.max_depth_reached, s.pixels_true,
+                  s.pixels_partial, s.pixels_uncertain,
+                  s.complete ? "true" : "false",
+                  s.timed_out ? "true" : "false",
+                  jsonQuote(gq_stop_reason_name(s.stop_reason)).c_str(),
+                  s.eval_count, s.time_ms);
+    return b;
+}
+
+int fail(bool json, const std::string &msg, int code = 1) {
+    if (json)
+        std::cout << "{\"ok\":false,\"error\":" << jsonQuote(msg) << "}\n";
+    else
+        std::cerr << msg << "\n";
+    return code;
+}
+
 } // namespace
 
 int runCli(int argc, char **argv) {
     // Unpack the embedded FLINT runtime before the first delay-loaded call.
     payload::prepare();
+    // Pull the global flags out first so every subcommand sees plain
+    // positional arguments: --bind sets the parse binding (before any
+    // parse), --json switches the stats report from key=value to JSON.
+    std::vector<char *> args;
+    args.reserve(static_cast<std::size_t>(argc));
+    bool json = false;
+    for (int i = 0; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (i >= 3 && a == "--bind" && i + 1 < argc) {
+            const std::string mode = argv[++i];
+            if (mode == "normal")
+                gq_set_binding_mode(1);
+            else if (mode == "compat")
+                gq_set_binding_mode(0);
+            else {
+                std::cerr << "unknown binding mode: " << mode
+                          << " (expected normal or compat)\n";
+                return 2;
+            }
+            continue;
+        }
+        if (i >= 3 && a == "--json") {
+            json = true;
+            continue;
+        }
+        args.push_back(argv[i]);
+    }
+    argc = int(args.size());
+    argv = args.data();
     if (argc >= 2 && std::string(argv[1]) == "gpu-info") {
         std::string info;
         if (gq::gpuPreviewAvailable(&info))
@@ -114,8 +212,7 @@ int runCli(int argc, char **argv) {
     char errBuf[512] = {};
     char typeBuf[64] = {};
     if (!gq_parse(source, errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)))) {
-        std::cerr << "parse error: " << errBuf << "\n";
-        return 1;
+        return fail(json, std::string("parse error: ") + errBuf);
     }
     if (command == "parse") {
         std::cout << "ok type=" << typeBuf << "\n";
@@ -135,16 +232,16 @@ int runCli(int argc, char **argv) {
                 height = std::stoi(argv[8]);
                 target = std::stod(argv[9]);
             } catch (const std::exception &) {
-                std::cerr << "invalid progress option\n";
-                return 2;
+                return fail(json, "invalid progress option", 2);
             }
         } else if (argc != 3) {
             std::cerr << "usage: gqcli progress <relation> [xmin xmax ymin ymax width height target_percent]\n";
             return 2;
         }
         ProgressPrint ctx;
+        ctx.json = json;
         GqStats stats{};
-    stats.struct_size = int(sizeof(stats));
+        stats.struct_size = int(sizeof(stats));
         if (!gq_render_progressive(source, xmin, xmax, ymin, ymax, width, height,
                                    -1, target, printProgress, &ctx,
                                    nullptr, 0, errBuf, int(sizeof(errBuf)),
@@ -170,8 +267,7 @@ int runCli(int argc, char **argv) {
                 opts.width = std::stoi(argv[8]);
                 opts.height = std::stoi(argv[9]);
             } catch (const std::exception &) {
-                std::cerr << "invalid gpu-preview option\n";
-                return 2;
+                return fail(json, "invalid gpu-preview option", 2);
             }
         } else if (argc != 4) {
             std::cerr << "usage: gqcli gpu-preview <relation> <out.png> [xmin xmax ymin ymax width height]\n";
@@ -180,13 +276,12 @@ int runCli(int argc, char **argv) {
         gq::Relation rel;
         gq::ParseError perr;
         if (!gq::parseRelation(source, rel, perr)) {
-            std::cerr << "parse error at " << perr.pos << ": " << perr.message << "\n";
-            return 1;
+            return fail(json, "parse error at " + std::to_string(perr.pos) +
+                                ": " + perr.message);
         }
         gq::GpuPreviewResult res;
         if (!gq::gpuPreview(rel, opts, res)) {
-            std::cerr << "gpu preview error: " << res.error << "\n";
-            return 1;
+            return fail(json, "gpu preview error: " + res.error);
         }
         std::vector<unsigned char> rgba(size_t(res.width) * size_t(res.height) * 4, 255);
         for (size_t i = 0; i < res.state.size(); ++i) {
@@ -198,8 +293,7 @@ int runCli(int argc, char **argv) {
             }
         }
         if (!gq_write_png(argv[3], rgba.data(), res.width, res.height)) {
-            std::cerr << "could not write PNG\n";
-            return 1;
+            return fail(json, "could not write PNG");
         }
         std::cout << "ok gpu true=" << res.pixels_true
                   << " uncertain=" << res.pixels_uncertain
@@ -242,17 +336,14 @@ int runCli(int argc, char **argv) {
                 } else if (opt == "--alpha-raw" && i + 1 < argc) {
                     alphaRaw = argv[++i];
                 } else {
-                    std::cerr << "unknown render-aa option: " << opt << "\n";
-                    return 2;
+                    return fail(json, "unknown render-aa option: " + opt, 2);
                 }
             } catch (const std::exception &) {
-                std::cerr << "invalid numeric render-aa option\n";
-                return 2;
+                return fail(json, "invalid numeric render-aa option", 2);
             }
         }
         if (width < 1 || height < 1 || width > 8192 || height > 8192) {
-            std::cerr << "size must be 1..8192\n";
-            return 2;
+            return fail(json, "size must be 1..8192", 2);
         }
         std::vector<unsigned char> rgba(size_t(width) * size_t(height) * 4, 0);
         GqStats stats{};
@@ -261,8 +352,7 @@ int runCli(int argc, char **argv) {
                           depth, aa, rgba.data(), int(rgba.size()),
                           errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)),
                           &stats)) {
-            std::cerr << "render error: " << errBuf << "\n";
-            return 1;
+            return fail(json, std::string("render error: ") + errBuf);
         }
         // Ink coverage on white: the alpha channel is the measured fraction of
         // the pixel that is inside the relation.
@@ -275,8 +365,7 @@ int runCli(int argc, char **argv) {
         }
         if (writePngWithProvenance(argv[3], out, width, height, source,
                                    xmin, xmax, ymin, ymax, stats) != GQ_PNG_OK) {
-            std::cerr << "could not write PNG\n";
-            return 1;
+            return fail(json, "could not write PNG");
         }
         if (!alphaRaw.empty()) {
             std::vector<unsigned char> alpha(size_t(width) * size_t(height));
@@ -290,16 +379,21 @@ int runCli(int argc, char **argv) {
             std::fwrite(alpha.data(), 1, alpha.size(), f);
             std::fclose(f);
         }
-        std::cout << "ok type=" << typeBuf << " aa=" << stats.antialias
-                  << " depth=" << stats.max_depth_reached
-                  << " true=" << stats.pixels_true
-                  << " partial=" << stats.pixels_partial
-                  << " uncertain=" << stats.pixels_uncertain
-                  << " stop=" << gq_stop_reason_name(stats.stop_reason)
-                  << " complete=" << stats.complete
-                  << " timed_out=" << stats.timed_out
-                  << " evals=" << stats.eval_count
-                  << " ms=" << stats.time_ms << "\n";
+        if (json) {
+            std::cout << statsJson(typeBuf, stats, width, height, xmin, xmax,
+                                   ymin, ymax) << "\n";
+        } else {
+            std::cout << "ok type=" << typeBuf << " aa=" << stats.antialias
+                      << " depth=" << stats.max_depth_reached
+                      << " true=" << stats.pixels_true
+                      << " partial=" << stats.pixels_partial
+                      << " uncertain=" << stats.pixels_uncertain
+                      << " stop=" << gq_stop_reason_name(stats.stop_reason)
+                      << " complete=" << stats.complete
+                      << " timed_out=" << stats.timed_out
+                      << " evals=" << stats.eval_count
+                      << " ms=" << stats.time_ms << "\n";
+        }
         return 0;
     }
 
@@ -316,8 +410,7 @@ int runCli(int argc, char **argv) {
                 height = std::stoi(argv[9]);
                 timeoutMs = std::stoi(argv[10]);
             } catch (const std::exception &) {
-                std::cerr << "invalid numeric render option\n";
-                return 2;
+                return fail(json, "invalid numeric render option", 2);
             }
         }
         std::vector<unsigned char> mask(size_t(width) * size_t(height) * 4, 0);
@@ -326,8 +419,7 @@ int runCli(int argc, char **argv) {
         if (!gq_render(source, xmin, xmax, ymin, ymax, width, height, timeoutMs,
                        mask.data(), int(mask.size()),
                        errBuf, int(sizeof(errBuf)), typeBuf, int(sizeof(typeBuf)), &stats)) {
-            std::cerr << "render error: " << errBuf << "\n";
-            return 1;
+            return fail(json, std::string("render error: ") + errBuf);
         }
         std::vector<unsigned char> rgba(size_t(width) * size_t(height) * 4, 255);
         for (size_t i = 0; i < mask.size(); i += 4) {
@@ -342,15 +434,19 @@ int runCli(int argc, char **argv) {
         }
         if (writePngWithProvenance(argv[3], rgba, width, height, source,
                                    xmin, xmax, ymin, ymax, stats) != GQ_PNG_OK) {
-            std::cerr << "could not write PNG\n";
-            return 1;
+            return fail(json, "could not write PNG");
         }
-        std::cout << "ok type=" << typeBuf << " true=" << stats.pixels_true
-                  << " uncertain=" << stats.pixels_uncertain
-                  << " complete=" << stats.complete
-                  << " timed_out=" << stats.timed_out
-                  << " evals=" << stats.eval_count
-                  << " ms=" << stats.time_ms << "\n";
+        if (json) {
+            std::cout << statsJson(typeBuf, stats, width, height, xmin, xmax,
+                                   ymin, ymax) << "\n";
+        } else {
+            std::cout << "ok type=" << typeBuf << " true=" << stats.pixels_true
+                      << " uncertain=" << stats.pixels_uncertain
+                      << " complete=" << stats.complete
+                      << " timed_out=" << stats.timed_out
+                      << " evals=" << stats.eval_count
+                      << " ms=" << stats.time_ms << "\n";
+        }
         return 0;
     }
     return 1;

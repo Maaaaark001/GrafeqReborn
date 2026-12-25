@@ -27,6 +27,17 @@
 - `GQ_EVAL_STATS=1` reports the fast/arb/escalate split and the cycle
   breakdown; `GQ_NO_FAST_EVAL=1` turns the pre-pass off for A/B runs.
 
+### CLI
+
+- `gqcli` takes `--bind normal|compat` on `render`, `render-aa` and
+  `progress`, so a script can reproduce either binding without setting
+  `GQ_BINDING_MODE`; the flag may appear anywhere on the command line.
+- `render`, `render-aa` and `progress` take `--json`: one JSON object on stdout (`ok`,
+  `out`, `w`, `h`, `true`, `partial`, `false`, `uncertain`, `evals`,
+  `ms`, `stop`, `depth`, `aa`, `binding`, `bindingNormal`, `pixels`,
+  `bytes`, `complete`, `timedOut`) and failures as
+  `{"ok":false,"error":...}`, so callers stop scraping text.
+
 ### Correctness
 
 - New `tests/test_fastdiff.cpp`: over about 84 000 random boxes spanning
@@ -48,7 +59,6 @@
 
 ### Features
 
-- Every exported PNG (CLI `render`/`render-aa` and GUI headless export)
 - Every exported PNG (CLI `render`/`render-aa` and GUI headless export)
   carries provenance as `tEXt` chunks written before `IDAT`: `Software`,
   `Source` (the relation expressions), `Range`, `Size` and a `Comment` with

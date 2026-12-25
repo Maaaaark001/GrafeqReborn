@@ -29,6 +29,15 @@ def render(expr, xmin, xmax, ymin, ymax, width=40, height=40, mode=None, out=Non
         raise RuntimeError(f"render failed: {expr} mode={mode}: {r.stdout} {r.stderr}")
     return int(m.group(1)), int(m.group(2)), int(m.group(3)), Path(out)
 
+def render_json(expr, xmin, xmax, ymin, ymax, bind, width=40, height=40):
+    out = Path(tempfile.gettempdir()) / "gq_bind_json.png"
+    r = subprocess.run([CLI, "render", expr, str(out), str(xmin), str(xmax),
+                        str(ymin), str(ymax), str(width), str(height), "5000",
+                        "--bind", bind, "--json"],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"render --json failed: {expr}: {r.stdout} {r.stderr}")
+    return json.loads(r.stdout)
 
 def check(cond, label):
     print(("ok    " if cond else "FAIL  ") + label)
@@ -106,5 +115,45 @@ with tempfile.TemporaryDirectory() as td:
         else:
             passed += check(r.returncode == 0 and red == 0, "gqjson bindingNormal=false uses compat binding")
 
-print(f"{passed}/14 binding checks passed")
-sys.exit(0 if passed == 14 else 1)
+# The gqcli --bind flag selects the same binding without the environment.
+total = 14
+j = render_json("y=sin(x)^2", 1.9, 1.91, 0.80, 0.95, "normal")
+passed += check(j["ok"] and j["true"] > 0, "gqcli --bind normal uses normal binding")
+total += 1
+j = render_json("y=sin(x)^2", 1.9, 1.91, -0.60, -0.30, "compat")
+passed += check(j["ok"] and j["true"] > 0, "gqcli --bind compat uses compat binding")
+total += 1
+j = render_json("y=sin(x)^2", 1.9, 1.91, 0.80, 0.95, "compat")
+passed += check(j["ok"] and j["true"] == 0, "gqcli --bind compat skips the normal curve")
+total += 1
+j = render_json("x+y>0", 0, 1, 0, 1, "normal", 20, 20)
+fields = {"ok", "type", "width", "height", "xmin", "xmax", "ymin", "ymax",
+          "aa", "depth", "true", "partial", "uncertain", "complete",
+          "timed_out", "stop", "evals", "ms"}
+passed += check(fields <= set(j) and j["ok"] and j["width"] == 20 and
+                j["height"] == 20 and j["complete"] is True and
+                isinstance(j["evals"], int) and j["evals"] > 0,
+                "gqcli --json prints the full stats object")
+total += 1
+out = Path(tempfile.gettempdir()) / "gq_bind_error.png"
+r = subprocess.run([CLI, "render", "bad(", str(out), "0", "1", "0", "1",
+                    "10", "10", "1000", "--json"],
+                   capture_output=True, text=True, timeout=30)
+try:
+    e = json.loads(r.stdout)
+except Exception:
+    e = {}
+passed += check(r.returncode != 0 and e.get("ok") is False and "error" in e,
+                "gqcli --json reports errors as JSON")
+total += 1
+r = subprocess.run([CLI, "progress", "x+y>0", "0", "1", "0", "1", "40", "40",
+                    "50", "--json"],
+                   capture_output=True, text=True, timeout=30)
+lines = [json.loads(x) for x in r.stdout.splitlines() if x.strip().startswith("{")]
+passed += check(r.returncode == 0 and lines and
+                all("pass" in x and "coverage" in x for x in lines),
+                "gqcli progress --json emits JSON lines")
+total += 1
+
+print(f"{passed}/{total} binding checks passed")
+sys.exit(0 if passed == total else 1)

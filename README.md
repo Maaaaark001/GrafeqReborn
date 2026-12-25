@@ -179,7 +179,16 @@ gqcli render-aa "sin(1/x)=0" out.png --range -1 1 -1 1 --size 800 800 --aa 2
 gqcli progress "y=sin(x*y)" -3 3 -2 2 640 480 99.9
 gqcli gpu-preview "y=sin(x)" preview.png -6 6 -3 3 640 360
 gqcli gpu-info
+gqcli render  "x^2+y^2<4" out.png -2 2 -2 2 300 300 5000 --json
+gqcli render  "y=sin(x)^2" out.png -2 2 -2 2 300 300 5000 --bind compat
 ```
+
+`--json` prints one object on stdout (`ok`, `out`, `w`, `h`, `true`,
+`partial`, `false`, `uncertain`, `evals`, `ms`, `stop`, `depth`, `aa`,
+`binding`, `bindingNormal`, `pixels`, `bytes`, `complete`, `timedOut`), and
+a failure as `{"ok":false,"error":...}`.  `--bind normal|compat` pins the
+relation-binding mode for one run, so a script does not have to set
+`GQ_BINDING_MODE`; both flags work on `render`, `render-aa` and `progress`.
 
 ### File formats
 
@@ -232,7 +241,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 The CTest suite runs three compiled tests (`tests/test_abi.c`,
-`tests/test_polar_zoom.cpp` and `tests/test_fastdiff.cpp`) and ten
+`tests/test_polar_zoom.cpp` and `tests/test_fastdiff.cpp`) and eleven
 end-to-end checks: syntax, binding
 modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
 invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
@@ -240,7 +249,8 @@ pixel, a timeout is respected, non-ASCII paths work, deep nesting and
 out-of-range literals are rejected, and the fast interval path agrees with the
 Arb-only path pixel for pixel), the polar viewport, classic `.gqs`
 import/export, the JSON round trip (`tools/check_json.py`: save, reload,
-compare relations, view and display settings), and `tools/check_runtime.py`
+compare relations, view and display settings), PNG provenance metadata
+(`tools/check_png_meta.py`), and `tools/check_runtime.py`
 (the runtime DLL closure matches the build layout).
 The scripts need only the Python standard library.
 
@@ -436,7 +446,16 @@ gqcli render-aa "sin(1/x)=0" out.png --range -1 1 -1 1 --size 800 800 --aa 2
 gqcli progress "y=sin(x*y)" -3 3 -2 2 640 480 99.9
 gqcli gpu-preview "y=sin(x)" preview.png -6 6 -3 3 640 360
 gqcli gpu-info
+gqcli render  "x^2+y^2<4" out.png -2 2 -2 2 300 300 5000 --json
+gqcli render  "y=sin(x)^2" out.png -2 2 -2 2 300 300 5000 --bind compat
 ```
+
+`--json` 在 stdout 打印一个对象（`ok`、`out`、`w`、`h`、`true`、`partial`、
+`false`、`uncertain`、`evals`、`ms`、`stop`、`depth`、`aa`、`binding`、
+`bindingNormal`、`pixels`、`bytes`、`complete`、`timedOut`），失败时打印
+`{"ok":false,"error":...}`。`--bind normal|compat` 为单次运行固定关系绑定
+模式，脚本不必再设置 `GQ_BINDING_MODE`；两个开关对 `render`、`render-aa`、
+`progress` 都有效。
 
 ### 文件格式
 
@@ -488,12 +507,12 @@ ctest --test-dir build --output-on-failure
 ```
 
 CTest 包含三个编译测试（`tests/test_abi.c`、`tests/test_polar_zoom.cpp` 与 `tests/test_fastdiff.cpp`）
-和十个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
+和十一个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
 可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
 超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝，以及双精度快速路径与
 纯 Arb 路径逐像素一致）、极坐标视口、经典 `.gqs` 导入导出、
-JSON 往返（`tools/check_json.py`：保存、重载并比较关系、视口与显示设置），以及
-`tools/check_runtime.py`（运行时 DLL 闭包与构建布局一致）。脚本只用 Python 标准库。
+JSON 往返（`tools/check_json.py`：保存、重载并比较关系、视口与显示设置）、
+PNG 溯源元数据（`tools/check_png_meta.py`），以及 `tools/check_runtime.py`（运行时 DLL 闭包与构建布局一致）。脚本只用 Python 标准库。
 
 单独运行：
 
