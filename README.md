@@ -54,7 +54,7 @@ arithmetic proof that the box it covers belongs to the solution set.
   exact image reaches 100 % a few seconds later.  The exact engine itself is
   fast: a double-precision
   interval pre-pass with a mean-value refinement decides most boxes before
-  Arb, constant folding drops tautological parameter definitions, and the
+  Arb and refutes straddling boxes with opposite-sign witnesses, constant folding drops tautological parameter definitions, and the
   progressive frontier is split across cores.  The 1.4 M-pixel "Sum of 10"
   example resolves 100 % in about one second.
 

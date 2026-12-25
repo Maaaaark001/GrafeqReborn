@@ -10,8 +10,14 @@
   mean-value refinement for the boxes the plain enclosure cannot settle.
   Whatever it cannot prove falls through to Arb, so every `true`/`false`
   pixel is still proven.  On `tools/harness/bench.py` (`gqcli`) the total
-  render time drops from 225.6 ms to about 72 ms (circle 35.2 → 16.7,
-  exp 14.0 → 3.8, sincos 86.9 → 22.7, implicit 89.5 → 28.5 ms).
+  render time drops from 225.6 ms to about 56 ms (circle 35.2 → 10.7,
+  exp 14.0 → 2.5, sincos 86.9 → 19.0, implicit 89.5 → 23.6 ms).
+  Boxes that the pre-pass cannot decide but that provably contain both a
+  satisfying and a failing point (opposite-sign witnesses at the corners,
+  with continuity for the equalities) now return `Unknown` directly instead
+  of asking Arb, which could only reach the same answer; Arb fallbacks drop
+  from 3405 to 0 (circle), 1269 to 0 (exp), 3225 to 180 (sincos) and
+  4511 to 1477 (implicit).
 - `GQ_EVAL_STATS=1` reports the fast/arb/escalate split and the cycle
   breakdown; `GQ_NO_FAST_EVAL=1` turns the pre-pass off for A/B runs.
 

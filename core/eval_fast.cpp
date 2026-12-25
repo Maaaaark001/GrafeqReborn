@@ -740,4 +740,52 @@ bool evalSignFast(const Expr &diff, const Box &point, int *sign) {
     return false;
 }
 
+// Witness search for a box the fast path could not decide.  Two points inside
+// the closed box where the difference lhs - rhs takes strictly opposite signs
+// rule out every verdict a sound evaluator could give: the box is not
+// uniformly true (one point fails the relation) and not uniformly false
+// (the other point satisfies it).  For the equality relations the satisfying
+// point cannot be observed at a point, so it comes from the intermediate
+// value theorem instead: lhs and rhs continuous on the box and a sign change
+// of their difference imply a zero somewhere in the box.  The caller may then
+// return Unknown without asking Arb.
+bool evalStraddlesFast(const Expr &e, const Box &box) {
+    if (!(box.x1 > box.x0) || !(box.y1 > box.y0)) return false;
+    // Only a comparison at the top of the tree can be refuted by witnesses in
+    // the difference alone; a composite predicate needs one per branch.
+    const NodeKind k = e.kind;
+    if (k != NodeKind::Eq && k != NodeKind::Ne && k != NodeKind::Lt &&
+        k != NodeKind::Le && k != NodeKind::Gt && k != NodeKind::Ge)
+        return false;
+    if (e.args.size() != 2) return false;
+    const Expr &lhs = *e.args[0];
+    const Expr &rhs = *e.args[1];
+    bool sawPos = false, sawNeg = false;
+    auto witness = [&](double x, double y) {
+        const Box p{x, x, y, y};
+        DI a, b;
+        if (!evalValueFast(lhs, p, a) || !evalValueFast(rhs, p, b)) return false;
+        if (!a.ok || !b.ok) return false;
+        const DI d = sub(a, b);
+        if (!d.ok) return false;
+        if (d.lo > 0.0) sawPos = true;
+        else if (d.hi < 0.0) sawNeg = true;
+        return sawPos && sawNeg;
+    };
+    // Corners first; stop as soon as both signs are witnessed.
+    bool both = false;
+    const double xs[2] = {box.x0, box.x1};
+    const double ys[2] = {box.y0, box.y1};
+    for (int i = 0; i < 4 && !both; ++i)
+        both = witness(xs[i & 1], ys[i >> 1]);
+    if (!both) return false;
+    // Strict inequalities are refuted pointwise, so they need no continuity;
+    // Eq/Ne lean on the zero that continuity guarantees.
+    if (k == NodeKind::Eq || k == NodeKind::Ne) {
+        if (!exprContinuousOnBox(lhs, box) || !exprContinuousOnBox(rhs, box))
+            return false;
+    }
+    return true;
+}
+
 } // namespace gq

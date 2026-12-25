@@ -113,8 +113,10 @@ struct Renderer {
     std::atomic<long long> fastTrue{0}, fastFalse{0}, arbTrue{0}, arbFalse{0},
         arbUnknown{0};
     std::atomic<long long> fastSign{0}, arbSign{0};
+    std::atomic<long long> fastStraddle{0};
     std::atomic<unsigned long long> cycFast{0}, cycArb{0};
     std::atomic<unsigned long long> cycPred{0}, cycArbPred{0};
+    std::atomic<unsigned long long> cycStraddle{0};
     const bool stats = []() {
         const char *v = std::getenv("GQ_EVAL_STATS");
         return v && *v && std::string(v) != "0";
@@ -140,6 +142,18 @@ struct Renderer {
                 ++fastCount;
                 if (fast == Tri::True) ++fastTrue; else ++fastFalse;
                 return fast;
+            }
+            // The box provably contains both a satisfying and a failing
+            // point, so no sound evaluator can decide it: skip the Arb
+            // fallback, which would only spend 80-bit arithmetic to reach
+            // the same Unknown.  Boxes without such witnesses still fall
+            // through, so nothing that Arb could prove is lost.
+            const unsigned long long t3 = stats ? rdtscNow() : 0;
+            const bool straddles = evalStraddlesFast(*rel.root, b);
+            if (stats) cycStraddle += rdtscNow() - t3;
+            if (straddles) {
+                ++fastStraddle;
+                return Tri::Unknown;
             }
         }
         ++arbCount;
@@ -593,6 +607,8 @@ struct Renderer {
                          cycFast.load(), cycArb.load(), totalCyc);
             std::fprintf(stderr, "cycles fastPred=%llu arbPred=%llu\n",
                          cycPred.load(), cycArbPred.load());
+            std::fprintf(stderr, "straddle=%lld cycles=%llu\n",
+                         fastStraddle.load(), cycStraddle.load());
         }
         res.time_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         res.type = relationTypeName(rel);

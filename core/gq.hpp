@@ -203,6 +203,12 @@ Tri evalBoolFast(const Expr &e, const Box &box);
 // false when the pre-pass cannot decide: the caller then falls back to Arb,
 // which also recognises points that lie on the curve within rounding error.
 bool evalSignFast(const Expr &diff, const Box &point, int *sign);
+// True when the box provably contains both a point satisfying `e` and a point
+// failing it; the only sound verdict for such a box is Unknown, so the caller
+// can skip the Arb fallback.  Witnesses are points inside the closed box where
+// the two sides of the comparison differ in sign; for Eq/Ne the satisfying
+// point follows from the intermediate value theorem and needs continuity.
+bool evalStraddlesFast(const Expr &e, const Box &box);
 bool exprStructurallyEqual(const Expr &a, const Expr &b);
 bool exprIsBoolean(const Expr &e);
 bool exprContinuous(const Expr &e);
