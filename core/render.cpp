@@ -66,6 +66,16 @@ struct Renderer {
     Clock::time_point deadline;
     std::vector<Box> resolvedTrue;
     std::vector<Box> resolvedUncertain;
+    // Leaf verdicts are recorded by pixel index.  The complete renderer
+    // marks the pixel that holds the witness point; a box-level verdict
+    // would fill the box's *rounded* pixel range instead, which can be one
+    // pixel wider than what was proven.
+    struct LeafPixel {
+        int x = 0;
+        int y = 0;
+    };
+    std::vector<LeafPixel> resolvedTruePixels;
+    std::vector<LeafPixel> resolvedUncertainPixels;
     std::vector<Box> frontier;
     // Cached (left - right) of the equality the IVT test looks at: one
     // expression evaluation per sample point instead of two.
@@ -777,11 +787,6 @@ struct Renderer {
     // into a permanent pink wedge at x = 1: the interval test on the pixel
     // is conservative (y and sin(x*y) share the variable y), while the
     // point samples are already decisive.
-    bool pixelSatisfies(const Box &b, bool &undecided) {
-        double wx = 0.0, wy = 0.0;
-        return sampleLeafEscalated(b, undecided, wx, wy);
-    }
-
     // Fraction of an n*n sub-sample grid inside a pixel that is definitely a
     // solution.  Only used for uncertain pixels at export quality: a pixel
     // the curve clips gets a proportionally faint alpha instead of a flat
@@ -835,6 +840,13 @@ struct Renderer {
             fillRect(b, 1);
         for (const Box &b : resolvedUncertain)
             fillRect(b, 2);
+        for (const LeafPixel &p : resolvedTruePixels)
+            state[size_t(p.y) * size_t(w) + size_t(p.x)] = 1;
+        for (const LeafPixel &p : resolvedUncertainPixels) {
+            unsigned char &s = state[size_t(p.y) * size_t(w) + size_t(p.x)];
+            if (s != 1)
+                s = 2;
+        }
         for (const Box &b : frontier)
             fillRect(b, 2);
     }
@@ -889,7 +901,9 @@ struct Renderer {
     // per-thread evaluator caches.
     void processFrontierBox(const Box &b, int depth, std::vector<Box> &trueOut,
                             std::vector<Box> &uncertainOut,
-                            std::vector<Box> &nextOut) {
+                            std::vector<Box> &nextOut,
+                            std::vector<LeafPixel> &truePix,
+                            std::vector<LeafPixel> &uncPix) {
         if (timedOut || (opt.cancelled && opt.cancelled())) {
             nextOut.push_back(b);
             return;
@@ -908,11 +922,32 @@ struct Renderer {
         int px0, px1, py0, py1;
         pixelRange(b, px0, px1, py0, py1);
         if (isLeafBox(b, px0, px1, py0, py1)) {
-            bool undecided = false;
-            if (pixelSatisfies(b, undecided))
-                trueOut.push_back(b);
-            else if (undecided)
-                uncertainOut.push_back(b);
+            // A leaf box can still straddle a pixel boundary.  Decide each
+            // pixel it touches the way the complete renderer does, and
+            // record the pixel index: filling the box's rounded pixel range
+            // would paint a neighbour that was never proven.
+            for (int y = py0; y < py1; ++y) {
+                for (int x = px0; x < px1; ++x) {
+                    const double ix0 = std::max(b.x0, xmin + x * dx);
+                    const double ix1 = std::min(b.x1, xmin + (x + 1) * dx);
+                    const double iy0 = std::max(b.y0, topY - (y + 1) * dy);
+                    const double iy1 = std::min(b.y1, topY - y * dy);
+                    if (!(ix0 < ix1 && iy0 < iy1))
+                        continue;
+                    const Box cell{ix0, ix1, iy0, iy1};
+                    bool undecided = false;
+                    double wx = 0.0, wy = 0.0;
+                    if (sampleLeafEscalated(cell, undecided, wx, wy) ||
+                        rayWitness(cell, wx, wy)) {
+                        if (curveUncertain)
+                            uncPix.push_back(LeafPixel{x, y});
+                        else
+                            truePix.push_back(LeafPixel{x, y});
+                    } else if (undecided) {
+                        uncPix.push_back(LeafPixel{x, y});
+                    }
+                }
+            }
             return;
         }
         if (depth >= maxDepth) {
@@ -936,6 +971,8 @@ struct Renderer {
                         RenderProgressFn progress, void *user) {
         resolvedTrue.clear();
         resolvedUncertain.clear();
+        resolvedTruePixels.clear();
+        resolvedUncertainPixels.clear();
         frontier.clear();
         frontier.push_back(Box{xmin, xmax, ymin, ymax});
         const double target = targetPercent > 0.0 ? std::min(100.0, targetPercent) : 100.0;
@@ -957,6 +994,7 @@ struct Renderer {
             if (useThreads) {
                 struct Part {
                     std::vector<Box> t, u, n;
+                    std::vector<LeafPixel> tp, up;
                 };
                 const int nthreads = int(std::min<unsigned>(hw, 8));
                 const std::vector<Box> &front = frontier;
@@ -975,7 +1013,8 @@ struct Renderer {
                         p.u.reserve((hi - lo) / 4 + 1);
                         p.n.reserve((hi - lo) + 1);
                         for (std::size_t i = lo; i < hi; ++i)
-                            processFrontierBox(front[i], depth, p.t, p.u, p.n);
+                            processFrontierBox(front[i], depth, p.t, p.u, p.n,
+                                               p.tp, p.up);
                     });
                 }
                 for (auto &th : pool)
@@ -984,11 +1023,17 @@ struct Renderer {
                     resolvedTrue.insert(resolvedTrue.end(), p.t.begin(), p.t.end());
                     resolvedUncertain.insert(resolvedUncertain.end(), p.u.begin(),
                                              p.u.end());
+                    resolvedTruePixels.insert(resolvedTruePixels.end(), p.tp.begin(),
+                                              p.tp.end());
+                    resolvedUncertainPixels.insert(resolvedUncertainPixels.end(),
+                                                   p.up.begin(), p.up.end());
                     next.insert(next.end(), p.n.begin(), p.n.end());
                 }
             } else {
                 for (const Box &b : frontier)
-                    processFrontierBox(b, depth, resolvedTrue, resolvedUncertain, next);
+                    processFrontierBox(b, depth, resolvedTrue, resolvedUncertain,
+                                       next, resolvedTruePixels,
+                                       resolvedUncertainPixels);
             }
             if (cancelled())
                 wasCancelled = true;

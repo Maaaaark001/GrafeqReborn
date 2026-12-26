@@ -334,6 +334,12 @@ if(BUILD_TESTING)
   gq_embed_runtime(test_rays)
   add_test(NAME rays COMMAND $<TARGET_FILE:test_rays>)
 
+  add_executable(test_progressive tests/test_progressive.cpp)
+  target_compile_options(test_progressive PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(test_progressive PRIVATE gqcore)
+  gq_embed_runtime(test_progressive)
+  add_test(NAME progressive COMMAND $<TARGET_FILE:test_progressive>)
+
   set(GQ_CLI_TESTS
     check_syntax
     check_multiinv
