@@ -12,6 +12,9 @@
 
 using namespace gq;
 
+// Unpacks the embedded runtime DLLs when built with GQ_FLINT_STATIC=OFF.
+extern "C" int gq_payload_prepare(void);
+
 namespace {
 
 const char *kExpressions[] = {
@@ -83,6 +86,7 @@ void sampleBoxes(std::mt19937_64 &rng, const Expr &root, const std::string &rel,
 
 int main()
 {
+    gq_payload_prepare();
     std::mt19937_64 rng(20261226);
     Stats total;
     for (const char *rel : kExpressions) {

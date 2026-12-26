@@ -10,6 +10,9 @@
 
 using gq::Box;
 
+// Unpacks the embedded runtime DLLs when built with GQ_FLINT_STATIC=OFF.
+extern "C" int gq_payload_prepare(void);
+
 static bool bruteExcludes(const Box &box) {
     const double rmax = std::max({std::hypot(box.x0, box.y0), std::hypot(box.x0, box.y1),
                                   std::hypot(box.x1, box.y0), std::hypot(box.x1, box.y1)});
@@ -30,6 +33,7 @@ static bool bruteExcludes(const Box &box) {
 }
 
 int main() {
+    gq_payload_prepare();
     std::mt19937_64 rng(7);
     std::uniform_real_distribution<double> u(-20.0, 20.0);
     std::uniform_real_distribution<double> w(0.0, 3.0);
