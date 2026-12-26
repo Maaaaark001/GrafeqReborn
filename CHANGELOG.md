@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.3 — 2026-12-26
+
+The GUI canvas (progressive renderer) now agrees pixel for pixel with the
+complete renderer that exports and `gqcli` use.  A leaf box that straddles a
+pixel boundary no longer paints the box's rounded pixel range (one pixel
+wider than what was proven) and no longer loses proven pixels to the
+straddle-splitting path: each touched pixel is decided exactly as the
+complete renderer does, so the `gcd` ray fans of Jupiter's Dawn
+(`Mixed Solid and Linelike`) are drawn at every quality level.
+
+### Correctness
+
+- `core/render.cpp`: pixel-leaf verdicts are recorded by pixel index
+  (`LeafPixel`) instead of by box; `processFrontierBox` decides every
+  pixel of a straddling leaf with the same sample + ray-witness path as
+  `handlePixelLeaf`, and `buildProgressiveState` applies those verdicts
+  after the box fills.  `pixelSatisfies` (box-level verdict) is gone.
+
+### Tests
+
+- New `tests/test_progressive.cpp` (CTest `progressive`): the progressive
+  and complete state arrays must be identical for Jupiter's Dawn
+  (180x150), `sin(x*y)` (160x160) and a disk (120x120); before the fix
+  5635 / 82 / 88 pixels differed.
+- `gqcli progress` at the GUI size (668x569) now matches `gqcli render-aa`
+  exactly (true=137049, uncertain=0, complete=1 on both).
+
 ## 1.0.2 — 2026-12-26
 
 Fixes the Jupiter's Dawn (GrafEq `Mixed Solid and Linelike`) relation: real

@@ -247,9 +247,9 @@ re-exported; the TLV reader and writer live in `native/`.
 ctest --test-dir build --output-on-failure
 ```
 
-The CTest suite runs four compiled tests (`tests/test_abi.c`,
-`tests/test_polar_zoom.cpp`, `tests/test_fastdiff.cpp` and
-`tests/test_rays.cpp`) and twelve
+The CTest suite runs five compiled tests (`tests/test_abi.c`,
+`tests/test_polar_zoom.cpp`, `tests/test_fastdiff.cpp`,
+`tests/test_rays.cpp` and `tests/test_progressive.cpp`) and twelve
 end-to-end checks: syntax, binding
 modes, multivalued inverses, inverse domains, rational gcd/lcm, the soundness
 invariants (`tools/check_soundness.py`: AA coverage never paints an unproven
@@ -523,7 +523,7 @@ gqcli render  "y=sin(x)^2" out.png -2 2 -2 2 300 300 5000 --bind compat
 ctest --test-dir build --output-on-failure
 ```
 
-CTest 包含四个编译测试（`tests/test_abi.c`、`tests/test_polar_zoom.cpp`、`tests/test_fastdiff.cpp` 与 `tests/test_rays.cpp`）
+CTest 包含五个编译测试（`tests/test_abi.c`、`tests/test_polar_zoom.cpp`、`tests/test_fastdiff.cpp`、`tests/test_rays.cpp` 与 `tests/test_progressive.cpp`）
 和十二个端到端检查：语法、绑定模式、多值反函数、反函数定义域、有理数 gcd/lcm、
 可靠性不变量（`tools/check_soundness.py`：抗锯齿覆盖率不会画出未证明的像素、
 超时生效、非 ASCII 路径可用、深层嵌套与越界字面量被拒绝，以及双精度快速路径与
