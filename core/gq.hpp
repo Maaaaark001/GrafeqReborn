@@ -76,6 +76,12 @@ struct Expr {
 
 struct Relation {
     std::shared_ptr<Expr> root;
+    // Extra domain requirements introduced when the renderer clears a
+    // rational equality's denominators for curve extraction.  Each entry is
+    // a predicate (Ne(denominator, 0)) that must hold for the original
+    // relation to be defined.  Empty for relations parsed or otherwise used
+    // without that algebraic normalisation.
+    std::vector<std::shared_ptr<Expr>> domainPredicates;
 };
 
 struct ParseError {

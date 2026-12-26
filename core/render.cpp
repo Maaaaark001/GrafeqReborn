@@ -218,7 +218,21 @@ struct Renderer {
         evalCheck();
         ++arbCount;
         const unsigned long long t0 = stats ? rdtscNow() : 0;
-        const Tri t = evalBool(*rel.root, b);
+        // A cleared equality is only equivalent to the original relation on
+        // the domain of the original denominators.  Intersect it with those
+        // nonzero constraints before using it for coverage or curve tracing.
+        Tri t = evalBool(*rel.root, b);
+        for (const auto &p : rel.domainPredicates) {
+            if (t == Tri::False)
+                break;
+            const Tri d = evalBool(*p, b);
+            if (d == Tri::False) {
+                t = Tri::False;
+                break;
+            }
+            if (d != Tri::True)
+                t = Tri::Unknown;
+        }
         if (stats) cycArbPred += rdtscNow() - t0;
         if (t == Tri::True) ++arbTrue;
         else if (t == Tri::False) ++arbFalse;
@@ -391,6 +405,42 @@ struct Renderer {
                 state[p] = found;
             }
         }
+    }
+
+    // A traced segment only exists on the original relation's domain.  The
+    // cell-wide predicate settles the common case; where the cell straddles
+    // a cleared pole, sample along the segment so a cancelled denominator
+    // factor cannot turn its zero line into a spurious solid branch.  A
+    // segment that is not proven valid is dropped, never drawn as a guess.
+    bool curveSegmentOnDomain(const Box &cell,
+                              double ax, double ay,
+                              double bx, double by) const {
+        if (rel.domainPredicates.empty())
+            return true;
+        for (const auto &p : rel.domainPredicates) {
+            // The double-interval pre-pass decides almost every cell and
+            // point without Arb.  Anything it leaves open is retried by the
+            // rigorous evaluator rather than guessed.
+            Tri d = evalBoolFast(*p, cell);
+            if (d == Tri::Unknown)
+                d = evalBool(*p, cell);
+            if (d == Tri::False)
+                return false;
+            if (d == Tri::True)
+                continue;
+            for (int k = 0; k <= 4; ++k) {
+                const double t = 0.25 * double(k);
+                const double x = ax + (bx - ax) * t;
+                const double y = ay + (by - ay) * t;
+                const Box q{x, x, y, y};
+                Tri at = evalBoolFast(*p, q);
+                if (at == Tri::Unknown)
+                    at = evalBool(*p, q);
+                if (at != Tri::True)
+                    return false;
+            }
+        }
+        return true;
     }
 
     void addCurveSegment(double ax, double ay, double bx, double by) {
@@ -573,7 +623,8 @@ struct Renderer {
             ++np;
         }
         if (np == 2) {
-            addCurveSegment(px[0], py[0], px[1], py[1]);
+            if (curveSegmentOnDomain(b, px[0], py[0], px[1], py[1]))
+                addCurveSegment(px[0], py[0], px[1], py[1]);
             return;
         }
         // Saddle cells (four crossings) need a topology decision; splitting
@@ -1657,6 +1708,65 @@ std::shared_ptr<Expr> mulRationalPart(const std::shared_ptr<Expr> &a,
     return makeExpr(NodeKind::Mul, {a, b});
 }
 
+void productFactors(const std::shared_ptr<Expr> &e,
+                    std::vector<std::shared_ptr<Expr>> &out) {
+    if (!e)
+        return;
+    if (e->kind == NodeKind::Mul) {
+        for (const auto &a : e->args)
+            productFactors(a, out);
+    } else {
+        out.push_back(e);
+    }
+}
+
+std::shared_ptr<Expr> productOf(
+    const std::vector<std::shared_ptr<Expr>> &factors) {
+    if (factors.empty())
+        return nullptr;
+    std::shared_ptr<Expr> out = factors[0];
+    for (size_t i = 1; i < factors.size(); ++i)
+        out = mulRationalPart(out, factors[i]);
+    return out;
+}
+
+// Cancel identical multiplicative factors in a rational subtree, keeping the
+// original denominator expressions as domain constraints separately.  This
+// is what removes an algebraic x=0 component from (x*y)/x before clearing:
+// y=(x*y)/x+1 must not become x=0, while the original x!=0 domain still
+// excludes the point the cancellation removed.
+void reduceRational(RationalExpr &r) {
+    if (!r.num || !r.den)
+        return;
+    std::vector<std::shared_ptr<Expr>> nf, df;
+    productFactors(r.num, nf);
+    productFactors(r.den, df);
+    if (nf.empty() || df.empty())
+        return;
+    std::vector<char> used(df.size(), 0);
+    std::vector<std::shared_ptr<Expr>> keepNum, keepDen;
+    for (const auto &n : nf) {
+        bool cancelled = false;
+        for (size_t j = 0; j < df.size(); ++j) {
+            if (!used[j] && df[j] && n &&
+                exprStructurallyEqual(*n, *df[j])) {
+                used[j] = 1;
+                cancelled = true;
+                break;
+            }
+        }
+        if (!cancelled)
+            keepNum.push_back(n);
+    }
+    for (size_t j = 0; j < df.size(); ++j)
+        if (!used[j])
+            keepDen.push_back(df[j]);
+    r.num = productOf(keepNum);
+    if (!r.num)
+        r.num = makeNumber(1.0);
+    r.den = productOf(keepDen);
+}
+
 bool toRational(const std::shared_ptr<Expr> &e, RationalExpr &out) {
     if (!e)
         return false;
@@ -1667,6 +1777,7 @@ bool toRational(const std::shared_ptr<Expr> &e, RationalExpr &out) {
             return false;
         out.num = mulRationalPart(a.num, b.den);
         out.den = mulRationalPart(a.den, b.num);
+        reduceRational(out);
         return true;
     }
     case NodeKind::Mul: {
@@ -1675,6 +1786,7 @@ bool toRational(const std::shared_ptr<Expr> &e, RationalExpr &out) {
             return false;
         out.num = mulRationalPart(a.num, b.num);
         out.den = mulRationalPart(a.den, b.den);
+        reduceRational(out);
         return true;
     }
     case NodeKind::Add:
@@ -1687,6 +1799,7 @@ bool toRational(const std::shared_ptr<Expr> &e, RationalExpr &out) {
         std::shared_ptr<Expr> right = mulRationalPart(b.num, a.den);
         out.num = makeExpr(op, {left, right});
         out.den = mulRationalPart(a.den, b.den);
+        reduceRational(out);
         return true;
     }
     case NodeKind::Neg: {
@@ -1707,14 +1820,28 @@ bool toRational(const std::shared_ptr<Expr> &e, RationalExpr &out) {
     }
 }
 
-// Rewrite an equality with a top-level denominator into F(x,y) = 0.  The
-// curve renderer otherwise treats a box that also contains a pole as
-// undefined and leaves a hole there, even when a real branch crosses it.
-// This is an algebraic normalisation: points where the original denominator
-// is zero are no longer excluded, so a relation whose cleared form has a
-// component on that line can gain isolated points or a spurious branch there.
+void collectDenominators(const Expr *e,
+                         std::vector<std::shared_ptr<Expr>> &out) {
+    if (!e)
+        return;
+    if (e->kind == NodeKind::Div && e->args.size() == 2 && e->args[1])
+        out.push_back(e->args[1]);
+    for (const auto &a : e->args)
+        collectDenominators(a.get(), out);
+}
+
+// Rewrite an equality with a top-level denominator into F(x,y) = 0 while
+// retaining every original denominator as a domain constraint.  Clearing
+// lets the curve renderer work through a box that contains a pole, where the
+// original division would be undefined, but the cleared equation alone is
+// only equivalent on points where all those denominators are nonzero: a
+// cancelled factor such as x/x would otherwise add its x=0 line as a
+// spurious branch.  The predicates are kept on the Relation and intersected
+// into every curve/point decision by the renderer.
 Relation clearEqualityDenominators(const Relation &rel) {
     if (!rel.root || rel.root->kind != NodeKind::Eq)
+        return rel;
+    if (exprUsesGcd(rel.root.get()))
         return rel;
     if (!containsDivision(rel.root.get()))
         return rel;
@@ -1731,6 +1858,19 @@ Relation clearEqualityDenominators(const Relation &rel) {
     // adds an extra node to every point evaluation and every interval
     // query for no benefit.
     out.root = makeExpr(NodeKind::Eq, {left, right});
+    // Collect denominators from the original tree, before rational
+    // multiplication introduces/duplicates factors.  A constant nonzero
+    // denominator (the common case for 1) carries no useful constraint.
+    std::vector<std::shared_ptr<Expr>> dens;
+    collectDenominators(rel.root.get(), dens);
+    for (const auto &den : dens) {
+        if (!den)
+            continue;
+        if (den->kind == NodeKind::Number && den->number != 0.0)
+            continue;
+        out.domainPredicates.push_back(makeExpr(
+            NodeKind::Ne, {den, makeNumber(0.0)}));
+    }
     return out;
 }
 

@@ -77,6 +77,22 @@ def main():
         check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
               'dense implicit curve family resolves completely')
 
+        # 1c. Clearing denominators is only valid on their nonzero domain.
+        #     (x*y)/x cancels to y, so y = (x*y)/x + 1 is unsatisfiable; the
+        #     unguarded cleared form would paint its spurious x=0 line.
+        r, data = render_aa('y = (x*y)/x + 1', (-1, 1, -1, 1), 80, td)
+        check(r.returncode == 0 and all(b == 0 for b in data),
+              'cancelled denominator factor leaves no spurious branch')
+        check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
+              'unsatisfiable cleared relation is still complete')
+
+        # A denominator factor hidden in a sum is not cancelled symbolically;
+        # the domain guard still prevents its zero line from being stroked as
+        # a proven curve (only an explicit uncertain marker may remain there).
+        r, data = render_aa('y = (x*y + x)/x', (-1, 1, -1, 1), 80, td)
+        check(r.returncode == 0 and 'true=0' in r.stdout,
+              'uncancelled denominator branch is not painted as true')
+
         # 2. A relation false everywhere must paint nothing at all.
         r, data = render_aa('x^2+y^2 = -1', (-3, 3, -3, 3), 48, td)
         check(r.returncode == 0 and all(b == 0 for b in data),

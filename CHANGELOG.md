@@ -19,8 +19,11 @@ Dense equality curves no longer break into dashes or moire in the preview.
   a sample landing on the curve.
 - The progressive/export paths share the same denominator-clearing
   normalisation for equality curves, so the preview does not spend its budget
-  on the raw pole expression.  This is an algebraic normalisation: points
-  where the original denominator is zero are not separately excluded.
+  on the raw pole expression.  Original denominators are carried on the
+  `Relation` as nonzero domain predicates and checked before any traced
+  segment is stroked; identical rational factors are cancelled first (with
+  the domain retained), so a cancelled factor such as x/x cannot add a
+  spurious line.  Points thrown away by cancellation remain excluded.
 
 ### Verification
 
@@ -29,8 +32,10 @@ Dense equality curves no longer break into dashes or moire in the preview.
   in about 2.8 s at AA=1 (471282 true pixels, 0 uncertain) where the previous
   leaf sampling and AA=3 path left visible gaps.
 - `tools/check_soundness.py` now distinguishes continuous stroke coverage
-  (equality curves) from quantised sub-sample coverage (filled predicates)
-  and checks the dense family resolves completely.
+  (equality curves) from quantised sub-sample coverage (filled predicates),
+  checks the dense family resolves completely, and checks that
+  `y = (x*y)/x + 1` paints nothing after cancellation (no spurious x=0
+  branch).
 
 ## 1.0.4 — 2026-12-26
 
