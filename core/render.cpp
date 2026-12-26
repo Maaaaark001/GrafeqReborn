@@ -260,6 +260,56 @@ struct Renderer {
         return (b.x1 - b.x0) <= dx * 1.01 && (b.y1 - b.y0) <= dy * 1.01;
     }
 
+    // A failed point sample is not a proof that a one-pixel box contains no
+    // solution.  A thin curve can pass between every point in the leaf's 3x3
+    // grid, especially near a pole or inside a dense family of branches.
+    // Only an interval proof that the predicate is False everywhere in the
+    // box may decide an equality leaf empty.  Split the leaf a little further
+    // (below display resolution) to give the interval test a chance to prove
+    // emptiness; if that still does not settle it, report Unknown so callers
+    // paint an uncertain pixel instead of silently dropping the curve.
+    bool isEqualityCurveRelation() const {
+        return rel.root && rel.root->kind == NodeKind::Eq &&
+               rel.root->args.size() == 2 && !usesGcd;
+    }
+
+    enum class LeafProof { Empty, Solution, Unknown };
+
+    LeafProof proveLeaf(const Box &b, int extraDepth) {
+        if (timedOut || wasCancelled)
+            return LeafProof::Unknown;
+        const Tri t = evalPredicate(b);
+        if (t == Tri::False)
+            return LeafProof::Empty;
+        if (t == Tri::True)
+            return LeafProof::Solution;
+        bool undecided = false;
+        double wx = 0.0, wy = 0.0;
+        if (sampleLeafEscalated(b, undecided, wx, wy))
+            return LeafProof::Solution;
+        if (undecided)
+            return LeafProof::Unknown;
+        if (extraDepth <= 0)
+            return LeafProof::Unknown;
+        const double xm = 0.5 * (b.x0 + b.x1);
+        const double ym = 0.5 * (b.y0 + b.y1);
+        if (xm == b.x0 || xm == b.x1 || ym == b.y0 || ym == b.y1)
+            return LeafProof::Unknown;
+        bool unknown = false;
+        const Box children[4] = {
+            {b.x0, xm, b.y0, ym}, {xm, b.x1, b.y0, ym},
+            {b.x0, xm, ym, b.y1}, {xm, b.x1, ym, b.y1},
+        };
+        for (const Box &c : children) {
+            const LeafProof p = proveLeaf(c, extraDepth - 1);
+            if (p == LeafProof::Solution)
+                return p;
+            if (p == LeafProof::Unknown)
+                unknown = true;
+        }
+        return unknown ? LeafProof::Unknown : LeafProof::Empty;
+    }
+
     // Sample the relation at a single point. Used for the "there exists a
     // point in this sub-region" rule.
     Tri samplePoint(double x, double y) {
@@ -591,6 +641,7 @@ struct Renderer {
 
     void handlePixelLeaf(const Box &b) {
         const unsigned char found = curveUncertain ? 2 : 1;
+        const bool equalityCurve = isEqualityCurveRelation();
         int px0, px1, py0, py1;
         pixelRange(b, px0, px1, py0, py1);
         if (px1 - px0 > 1 || py1 - py0 > 1) {
@@ -608,6 +659,18 @@ struct Renderer {
                     if (!(ix0 < ix1 && iy0 < iy1))
                         continue;
                     const Box ib{ix0, ix1, iy0, iy1};
+                    if (equalityCurve) {
+                        const LeafProof proof = proveLeaf(ib, 2);
+                        if (proof == LeafProof::Empty)
+                            continue;
+                        unsigned char &s =
+                            state[size_t(y) * size_t(w) + size_t(x)];
+                        if (proof == LeafProof::Solution && found == 1)
+                            s = 1;
+                        else if (s != 1)
+                            s = 2;
+                        continue;
+                    }
                     bool undecided = false;
                     double wx = 0.0, wy = 0.0;
                     const bool inside = sampleLeafEscalated(ib, undecided, wx, wy);
@@ -631,6 +694,14 @@ struct Renderer {
                     }
                 }
             }
+            return;
+        }
+        if (equalityCurve) {
+            const LeafProof proof = proveLeaf(b, 2);
+            if (proof == LeafProof::Solution)
+                fillRect(b, found);
+            else if (proof == LeafProof::Unknown)
+                fillRect(b, 2);
             return;
         }
         bool undecided = false;
@@ -922,6 +993,7 @@ struct Renderer {
         int px0, px1, py0, py1;
         pixelRange(b, px0, px1, py0, py1);
         if (isLeafBox(b, px0, px1, py0, py1)) {
+            const bool equalityCurve = isEqualityCurveRelation();
             // A leaf box can still straddle a pixel boundary.  Decide each
             // pixel it touches the way the complete renderer does, and
             // record the pixel index: filling the box's rounded pixel range
@@ -935,6 +1007,18 @@ struct Renderer {
                     if (!(ix0 < ix1 && iy0 < iy1))
                         continue;
                     const Box cell{ix0, ix1, iy0, iy1};
+                    if (equalityCurve) {
+                        const LeafProof proof = proveLeaf(cell, 2);
+                        if (proof == LeafProof::Solution) {
+                            if (curveUncertain)
+                                uncPix.push_back(LeafPixel{x, y});
+                            else
+                                truePix.push_back(LeafPixel{x, y});
+                        } else if (proof == LeafProof::Unknown) {
+                            uncPix.push_back(LeafPixel{x, y});
+                        }
+                        continue;
+                    }
                     bool undecided = false;
                     double wx = 0.0, wy = 0.0;
                     if (sampleLeafEscalated(cell, undecided, wx, wy) ||
