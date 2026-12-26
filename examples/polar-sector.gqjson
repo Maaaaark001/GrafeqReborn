@@ -5,7 +5,7 @@
     "display": {
         "grid": true,
         "polar": true,
-        "polarRMin": 0.5,
+        "polarRMin": 0,
         "polarRMax": 3,
         "polarThetaMin": 0,
         "polarThetaMax": 180,

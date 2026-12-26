@@ -124,7 +124,10 @@ Build options:
   row.  A relation may contain several tab-separated constraints and
   relation-local parameter definitions.
 - **View range** — type a box or drag on the canvas; the wheel zooms about the
-  pointer, and *Reset view* returns to the example's own box.
+  pointer, and *Reset view* returns to the example's own box.  In Polar View
+  the same panel becomes *Polar range (r, θ°)* and shows the effective
+  `r` and `theta` scope; *Apply view* edits it, and `rmax = 0` still means
+  automatic.
 - **Display** — grid, axes, ticks, uncertain-pixel outlines, colour blending,
   function binding (see `docs/GRAMMAR.md`), GPU preview and background colour.
 - **Quality** — the resolved-area target for the live render.  *Draft* and
@@ -407,7 +410,9 @@ ctest --test-dir build --output-on-failure
 - **关系列表** —— 每行一条关系及其颜色；*Add* / *Remove* / *Visible* 与 *Expression* +
   *Apply* 编辑选中项。一条关系里可以用制表符分隔多个约束，也可以写关系内参数定义。
 - **视图范围** —— 直接输入数值或在画布上拖拽；滚轮以指针为中心缩放，
-  *Reset view* 回到示例自带的视图。
+  *Reset view* 回到示例自带的视图。切到极坐标视图后，同一个面板会变为
+  *Polar range (r, θ°)*，显示当前生效的 `r` 与 `theta` 范围；
+  *Apply view* 编辑它，`rmax = 0` 仍表示自动。
 - **显示** —— 网格、坐标轴、刻度、不确定像素描边、混色、函数结合方式
   （见 `docs/GRAMMAR.md`）、GPU 预览与背景色。
 - **质量** —— 实时渲染的已判定面积目标。*Draft* 与 *Normal* 保留 4 秒交互预算

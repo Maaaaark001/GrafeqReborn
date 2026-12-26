@@ -1,18 +1,26 @@
 # Changelog
 
-## Unreleased
+## 1.0.5 — 2026-12-27
 
 Dense equality curves no longer break into dashes or moire in the preview.
 
 ### GUI
 
+- The sidebar view box now becomes a polar range display while Polar View is
+  active: it shows the effective `rmin`/`rmax` and the theta interval in
+  degrees, and *Apply view* edits that scope.  Wheel zoom, the Polar Scope
+  dialog, mode switches, file loads and *Reset view* all refresh it.  After
+  switching to polar mode the box no longer shows the unrelated Cartesian
+  `x`/`y` viewport, so a clipped wedge or inner radius can be read directly
+  from the controls instead of looking like a rendering fault.
 - Polar mouse dragging is now a true pan of the finished projection.  It
   changes a separate view offset (persisted as `polarPanX`/`polarPanY`)
   instead of shifting `rmin`/`rmax` and the theta wedge.  A drag therefore
   translates the curve and grid without cutting an annular hole through the
   plot, rotating a partial sector, or clipping the outer rings.
-- The built-in *Polar sector* example no longer opens an artificial inner
-  radius: its half-plane wedge still clips `theta` to 0..180 degrees, but
+- The built-in *Polar sector* example (and `examples/polar-sector.gqjson`)
+  no longer opens an artificial inner radius: its half-plane wedge still
+  clips `theta` to 0..180 degrees, but
   `rmin` is 0 so the rose's petals reach the pole as drawn.  The old 0.5
   inner radius was easy to mistake for a hole punched through the curve.
 

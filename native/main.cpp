@@ -274,10 +274,38 @@ void syncList() {
 
 void updateViewControls() {
     wchar_t buf[64];
-    std::swprintf(buf, 64, L"%.8g", g.doc.xmin); SetWindowTextW(g.xmin, buf);
-    std::swprintf(buf, 64, L"%.8g", g.doc.xmax); SetWindowTextW(g.xmax, buf);
-    std::swprintf(buf, 64, L"%.8g", g.doc.ymin); SetWindowTextW(g.ymin, buf);
-    std::swprintf(buf, 64, L"%.8g", g.doc.ymax); SetWindowTextW(g.ymax, buf);
+    if (g.doc.polar) {
+        // Show the effective polar parameter range rather than the Cartesian
+        // viewport.  A zero rmax means "automatic", and a wrapped theta
+        // interval is presented as an increasing pair of angles.
+        const double rmax = gu::polarRMax(g.doc);
+        const double rmin = gu::polarRMin(g.doc, rmax);
+        double thetaLo = 0.0, thetaHi = 360.0;
+        double start = 0.0, span = 360.0;
+        if (gu::polarThetaScope(g.doc, start, span)) {
+            thetaLo = start;
+            thetaHi = start + span;
+        }
+        std::swprintf(buf, 64, L"%.8g", rmin); SetWindowTextW(g.xmin, buf);
+        std::swprintf(buf, 64, L"%.8g", rmax); SetWindowTextW(g.xmax, buf);
+        std::swprintf(buf, 64, L"%.8g", thetaLo); SetWindowTextW(g.ymin, buf);
+        std::swprintf(buf, 64, L"%.8g", thetaHi); SetWindowTextW(g.ymax, buf);
+        SetWindowTextW(g.capView, L"Polar range (r, θ°)");
+        SetWindowTextW(g.lblXMin, L"r min");
+        SetWindowTextW(g.lblXMax, L"r max");
+        SetWindowTextW(g.lblYMin, L"θ min");
+        SetWindowTextW(g.lblYMax, L"θ max");
+    } else {
+        std::swprintf(buf, 64, L"%.8g", g.doc.xmin); SetWindowTextW(g.xmin, buf);
+        std::swprintf(buf, 64, L"%.8g", g.doc.xmax); SetWindowTextW(g.xmax, buf);
+        std::swprintf(buf, 64, L"%.8g", g.doc.ymin); SetWindowTextW(g.ymin, buf);
+        std::swprintf(buf, 64, L"%.8g", g.doc.ymax); SetWindowTextW(g.ymax, buf);
+        SetWindowTextW(g.capView, L"View range");
+        SetWindowTextW(g.lblXMin, L"x min");
+        SetWindowTextW(g.lblXMax, L"x max");
+        SetWindowTextW(g.lblYMin, L"y min");
+        SetWindowTextW(g.lblYMax, L"y max");
+    }
     SendMessageW(g.chkGrid, BM_SETCHECK, g.doc.grid ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g.chkAxes, BM_SETCHECK, g.doc.axes ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g.chkTicks, BM_SETCHECK, g.doc.ticks ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -869,6 +897,40 @@ bool viewSpanUsable(double lo, double hi) {
 
 void applyViewControls() {
     double a, b, c, d;
+    if (g.doc.polar) {
+        if (!getDouble(g.xmin, a) || !getDouble(g.xmax, b) ||
+            !getDouble(g.ymin, c) || !getDouble(g.ymax, d)) {
+            MessageBoxW(g.hwnd,
+                L"Polar range must be four finite numbers: rmin, rmax, "
+                L"theta min and theta max (degrees).",
+                kTitle, MB_ICONERROR | MB_OK);
+            return;
+        }
+        const bool radialOk = a >= 0.0 && b >= 0.0 && (b == 0.0 || b > a);
+        GraphDoc probe = g.doc;
+        probe.polarThetaMin = c;
+        probe.polarThetaMax = d;
+        double start = 0.0, span = 0.0;
+        const bool partial = gu::polarThetaScope(probe, start, span);
+        const bool thetaOk = !partial || span > 1e-9;
+        if (!radialOk || !thetaOk) {
+            MessageBoxW(g.hwnd,
+                L"Require rmin >= 0, rmax > rmin (0 means auto), and a "
+                L"nonempty theta interval in degrees.",
+                kTitle, MB_ICONERROR | MB_OK);
+            return;
+        }
+        g.doc.polarRMin = a;
+        g.doc.polarRMax = b;
+        g.doc.polarThetaMin = c;
+        g.doc.polarThetaMax = d;
+        g.doc.modified = true;
+        g.canvas.invalidate();
+        updateViewControls();
+        updateTitle();
+        scheduleRender();
+        return;
+    }
     if (!getDouble(g.xmin, a) || !getDouble(g.xmax, b) ||
         !getDouble(g.ymin, c) || !getDouble(g.ymax, d) ||
         !viewSpanUsable(a, b) || !viewSpanUsable(c, d)) {
@@ -908,6 +970,8 @@ void zoomView(double factor) {
         g.doc.modified = true;
         g.canvas.invalidate();
         g.canvas.setRendering(true);
+        updateViewControls();
+        updateTitle();
         scheduleRender();
         return;
     }
@@ -961,7 +1025,7 @@ void toggleDisplay(int cmd) {
     checkMenuState();
     g.canvas.invalidate();
     updateTitle();
-    if (rebind)
+    if (rebind || cmd == CMD_POLAR)
         scheduleRender();
 }
 
@@ -1125,8 +1189,10 @@ void choosePolarScope() {
         g.doc.polar = true;
         g.doc.modified = true;
         checkMenuState();
+        updateViewControls();
         g.canvas.invalidate();
         updateTitle();
+        scheduleRender();
     }
 }
 
