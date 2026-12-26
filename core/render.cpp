@@ -432,15 +432,19 @@ struct Renderer {
                 const double t = 0.25 * double(k);
                 const double x = ax + (bx - ax) * t;
                 const double y = ay + (by - ay) * t;
-                // A crossing bisected to 1e-16 next to a pole is not a
-                // different point from the pole: a zero-width sample would
-                // let an unaligned spurious x=0 branch pass the nonzero test
-                // by floating-point luck.  Grow the sample by a negligible
-                // box so points within rounding error of a zero denominator
-                // are rejected, not certified.
-                const double pad = 1e-12 * std::max({1.0, std::fabs(x),
-                                                     std::fabs(y)});
-                const Box q{x - pad, x + pad, y - pad, y + pad};
+                // The crossing was located by a fixed number of bisections,
+                // so its coordinate can sit up to a small fraction of a
+                // pixel away from a pole.  A zero-width sample would let an
+                // unaligned spurious branch pass the nonzero test by
+                // floating-point luck.  Grow the sample by a conservative
+                // fraction of a pixel so anything within tracing error of a
+                // zero denominator is rejected, not certified.
+                // Match the 12-step bisection bracket above: a point can be
+                // about cell/4096 away from its true crossing, and the cell
+                // is at most one pixel wide.
+                const double padx = std::fabs(dx) / 2048.0;
+                const double pady = std::fabs(dy) / 2048.0;
+                const Box q{x - padx, x + padx, y - pady, y + pady};
                 Tri at = evalBoolFast(*p, q);
                 if (at == Tri::Unknown)
                     at = evalBool(*p, q);
@@ -510,7 +514,11 @@ struct Renderer {
             oy = y1;
             return true;
         }
-        for (int i = 0; i < 5; ++i) {
+        // Twelve bisections leave a bracket about 1/4096 of the original
+        // cell wide.  Pole-adjacent branches can be much closer than one
+        // pixel, so five steps were not accurate enough to tell a genuine
+        // branch from a spurious zero-denominator one without rejecting both.
+        for (int i = 0; i < 12; ++i) {
             const double mx = 0.5 * (x0 + x1);
             const double my = 0.5 * (y0 + y1);
             bool ok = true;

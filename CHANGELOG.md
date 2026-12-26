@@ -25,9 +25,11 @@ Dense equality curves no longer break into dashes or moire in the preview.
   the domain retained), and factors common to both terms of a sum or
   subtraction are pulled out before cancellation.  A cancelled factor such
   as x/x, whether literal or hidden in `(x*y + x)/x`, therefore cannot add a
-  spurious line.  Domain samples are grown by a negligible box so a crossing
-  bisected a few ulps from a pole cannot slip past the nonzero proof.  Points
-  thrown away by cancellation remain excluded.
+  spurious line.  Edge crossings are bisected twelve times and domain
+  samples are checked on a 1/2048-pixel box, so a pole-adjacent crossing
+  that moved with the bisection error cannot slip past the nonzero proof
+  while genuinely near-pole branches survive.  Points thrown away by
+  cancellation remain excluded.
 
 ### Verification
 
@@ -40,7 +42,9 @@ Dense equality curves no longer break into dashes or moire in the preview.
   checks the dense family resolves completely, and checks that both
   `y = (x*y)/x + 1`, `y = (x*y + x)/x` and `y = (x*y + x^2)/x` paint
   nothing (no spurious x=0 branch, literal, hidden in a sum, or hidden in a
-  power).
+  power), and `y = (x^2*y + x^2)/x` keeps its real `y = x/(1-x)` branch
+  while dropping the sign-changing spurious vertical branch even on an
+  unaligned pixel grid.
 
 ## 1.0.4 — 2026-12-26
 
