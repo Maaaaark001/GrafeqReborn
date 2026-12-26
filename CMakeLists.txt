@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(GrafeqReborn VERSION 1.0.3 LANGUAGES C CXX)
+project(GrafeqReborn VERSION 1.0.4 LANGUAGES C CXX)
 enable_language(RC)
 
 find_package(Git QUIET)
@@ -339,6 +339,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_progressive PRIVATE gqcore)
   gq_embed_runtime(test_progressive)
   add_test(NAME progressive COMMAND $<TARGET_FILE:test_progressive>)
+
+  add_executable(test_frame_queue tests/test_frame_queue.cpp)
+  target_include_directories(test_frame_queue PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/native")
+  target_compile_options(test_frame_queue PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  add_test(NAME frame_queue COMMAND $<TARGET_FILE:test_frame_queue>)
 
   set(GQ_CLI_TESTS
     check_syntax

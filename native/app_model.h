@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 constexpr UINT kMsgRenderDone = WM_APP + 10;
@@ -77,3 +78,12 @@ struct RenderOutput {
     double ms = 0.0;
     std::string error;
 };
+
+// A final notification carries authoritative counts and the stop reason but no
+// pixels.  When it coalesces with the last progress frame for the same render,
+// keep that frame's image instead of replacing it with an empty one; losing it
+// leaves the canvas and status bar stuck on the previous refinement pass.
+inline void coalesceRenderFrames(RenderOutput &older, RenderOutput &newer) {
+    if (newer.layers.empty() && !older.layers.empty())
+        newer.layers = std::move(older.layers);
+}

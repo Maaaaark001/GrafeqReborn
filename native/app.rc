@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "GrafeqReborn"
             VALUE "FileDescription", "GrafeqReborn - implicit relation grapher"
-            VALUE "FileVersion", "1.0.3.0"
+            VALUE "FileVersion", "1.0.4.0"
             VALUE "InternalName", "GrafeqReborn"
             VALUE "OriginalFilename", "GrafeqReborn.exe"
             VALUE "ProductName", "GrafeqReborn"
-            VALUE "ProductVersion", "1.0.3.0"
+            VALUE "ProductVersion", "1.0.4.0"
             VALUE "LegalCopyright", "Independent implementation. MIT licensed."
         END
     END

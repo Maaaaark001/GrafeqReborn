@@ -390,6 +390,7 @@ void queueFrame(HWND hwnd, RenderOutput *out) {
         FrameKey key{out->generation, out->layerIndex, out->preview};
         auto it = pendingFrames.find(key);
         if (it != pendingFrames.end()) {
+            coalesceRenderFrames(*it->second, *out);
             delete it->second;
             it->second = out;
         } else {
@@ -2514,8 +2515,7 @@ void handleRenderOutput(RenderOutput *out) {
             delete out;
             return;
         } else {
-            if (out->layerIndex >= 0 && out->layerIndex < int(g.canvas.layers.size()) &&
-                !out->layers.empty()) {
+            if (out->layerIndex >= 0 && out->layerIndex < int(g.canvas.layers.size())) {
                 const std::size_t slot = std::size_t(out->layerIndex);
                 const long long totalPixels = 1LL * out->width * out->height;
                 const bool informative =
@@ -2529,7 +2529,8 @@ void handleRenderOutput(RenderOutput *out) {
                 const bool keepPreview =
                     slot < g.previewShowing.size() && g.previewShowing[slot] &&
                     !informative;
-                if (!keepPreview) {
+                const bool applyImage = !out->layers.empty() && !keepPreview;
+                if (applyImage) {
                     g.canvas.layers[slot] = std::move(out->layers[0]);
                     if (slot < g.previewShowing.size())
                         g.previewShowing[slot] = 0;
@@ -2537,9 +2538,12 @@ void handleRenderOutput(RenderOutput *out) {
                         g.rigorousShown[slot] = 1;
                     g.canvas.invalidate();
                 }
-                if (slot < g.layerUncertain.size())
+                // A final frame is authoritative even when it is only a marker
+                // after the last image has already been displayed.  Updating
+                // the counts here keeps the status line in step with it.
+                if ((out->final || applyImage) && slot < g.layerUncertain.size())
                     g.layerUncertain[slot] = out->uncertainPixels;
-                if (slot < g.layerTotal.size())
+                if ((out->final || applyImage) && slot < g.layerTotal.size())
                     g.layerTotal[slot] = out->width * out->height;
             }
             if (out->final && out->layerIndex >= 0 &&

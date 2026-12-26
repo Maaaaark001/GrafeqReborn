@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.4 — 2026-12-26
+
+The GUI preview now finishes at 100% after the final refinement pass when a
+slow view sends that pass while the preceding progress frame is still waiting
+for the message loop.  The status bar no longer stays stuck at 99.x% with
+"stopped: detail limit reached" until the view is nudged.
+
+### Correctness
+
+- `native/main.cpp`: coalescing frames in `queueFrame` keeps the pending
+  progress image when the newer frame is the image-less final notification.
+  Before, the final frame replaced it, so `handleRenderOutput` skipped the
+  image (and count updates) and left the previous pass on screen.  Final
+  counts and stop reason are still applied.
+
+### Tests
+
+- New `tests/test_frame_queue.cpp` (CTest `frame_queue`): a coalesced final
+  frame keeps the pending image, a newer image still wins over an older one,
+  and a final frame with its own image is left alone.
+- Reproduced in the GUI at the 1837x1228 client size with maximized view:
+  before, the status stayed at 99.380% / 14074 uncertain pixels; after, it
+  reports 100.000% / 0 uncertain.
+
 ## 1.0.3 — 2026-12-26
 
 The GUI canvas (progressive renderer) now agrees pixel for pixel with the
