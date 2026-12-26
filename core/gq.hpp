@@ -145,6 +145,11 @@ struct RenderOptions {
     // supersampled export always turns it off: its sub-samples already cover
     // the pixel.
     bool leaf_refine = false;
+    // Stroke width, in this renderer's own pixels, used by the geometric
+    // equality-curve renderer.  renderRelation() scales this with the
+    // supersampling factor before it calls the fine renderer, so a downsampled
+    // export keeps a one-output-pixel stroke.
+    double curve_stroke_width = 1.0;
     // Draw undecided pixels at their measured coverage instead of a flat tint,
     // so preview edges antialias themselves.  Off for export renders.
     bool preview_antialias = true;

@@ -59,6 +59,11 @@ struct Renderer {
     std::atomic<bool> sawDepthCap{false};
     std::atomic<bool> wasCancelled{false};
     std::vector<unsigned char> state; // 0=false, 1=true, 2=uncertain
+    // Equality relations are drawn as geometric curves with a fixed-width
+    // stroke.  `coverage` holds the per-pixel stroke coverage (0..1); `state`
+    // records whether the pixel was touched (true) or left unresolved.
+    bool curveMode = false;
+    std::vector<float> coverage;
     std::atomic<unsigned long long> evalCount{0};
     std::atomic<bool> timedOut{false};
     bool noDeadline = false;
@@ -107,6 +112,7 @@ struct Renderer {
         maxDepth = o.max_depth > 0 ? o.max_depth : 16;
         curveUncertain = o.curve_pixels_uncertain;
         usesGcd = exprUsesGcd(rel.root.get());
+        curveMode = isEqualityCurveRelation();
         if (const char *env = std::getenv("GQ_COMPAT_COLORS"))
             if (*env && std::string(env) != "0")
                 curveUncertain = true;
@@ -203,6 +209,23 @@ struct Renderer {
         return t;
     }
 
+    // Curve extraction compares cell verdicts across a grid.  Keep every
+    // cell decision on the rigorous evaluator: the optional fast pre-pass is
+    // allowed to prove some cells sooner, which would make the retained
+    // uncertain fringe (and therefore the image) depend on the switch.
+    Tri evalCurvePredicate(const Box &b) {
+        ++evalCount;
+        evalCheck();
+        ++arbCount;
+        const unsigned long long t0 = stats ? rdtscNow() : 0;
+        const Tri t = evalBool(*rel.root, b);
+        if (stats) cycArbPred += rdtscNow() - t0;
+        if (t == Tri::True) ++arbTrue;
+        else if (t == Tri::False) ++arbFalse;
+        else ++arbUnknown;
+        return t;
+    }
+
     void pixelRange(const Box &b, int &px0, int &px1, int &py0, int &py1) const {
         auto clampI = [](int v, int lo, int hi) {
             return std::max(lo, std::min(hi, v));
@@ -278,7 +301,7 @@ struct Renderer {
     LeafProof proveLeaf(const Box &b, int extraDepth) {
         if (timedOut || wasCancelled)
             return LeafProof::Unknown;
-        const Tri t = evalPredicate(b);
+        const Tri t = evalCurvePredicate(b);
         if (t == Tri::False)
             return LeafProof::Empty;
         if (t == Tri::True)
@@ -289,6 +312,14 @@ struct Renderer {
             return LeafProof::Solution;
         if (undecided)
             return LeafProof::Unknown;
+        // A box that crosses an undefined domain (negative-base powers with a
+        // variable exponent, inverse-function guards, poles) keeps the
+        // historical "no real value here" convention: the point samples
+        // above are the last word.  Only on boxes where the relation is
+        // continuous does a sample miss mean "not proven empty" rather than
+        // "empty".
+        if (!exprContinuousOnBox(*rel.root, b))
+            return LeafProof::Empty;
         if (extraDepth <= 0)
             return LeafProof::Unknown;
         const double xm = 0.5 * (b.x0 + b.x1);
@@ -308,6 +339,374 @@ struct Renderer {
                 unknown = true;
         }
         return unknown ? LeafProof::Unknown : LeafProof::Empty;
+    }
+
+    // ---- geometric equality curves -------------------------------------
+    // Equality predicates have a one-dimensional zero set.  Point-sampling
+    // pixels and hoping one of the samples lands on that set is the source
+    // of dashes and moire in dense regions.  Instead evaluate the sign on a
+    // grid, refine every grid cell whose interval enclosure still overlaps
+    // zero but whose corners agree, and connect edge crossings with marching
+    // squares.  The resulting segments are stroked with a fixed-width,
+    // antialiased line, so line weight does not depend on the supersampling
+    // factor and continuity does not depend on a point hitting the curve.
+    int curveRawSign(double x, double y, bool *ok) {
+        const Expr &diff = equalityDiff(*rel.root);
+        bool localOk = true;
+        const int s = pointSignCached(diff, x, y, &localOk);
+        if (ok)
+            *ok = localOk;
+        if (!localOk)
+            return 2;
+        return s < 0 ? -1 : (s > 0 ? 1 : 0);
+    }
+
+    bool curveContinuous(const Box &b) const {
+        if (!rel.root || rel.root->kind != NodeKind::Eq ||
+            rel.root->args.size() != 2)
+            return false;
+        return exprContinuousOnBox(*rel.root->args[0], b) &&
+               exprContinuousOnBox(*rel.root->args[1], b);
+    }
+
+    void markCurveUncertainBox(const Box &b) {
+        int px0, px1, py0, py1;
+        pixelRange(b, px0, px1, py0, py1);
+        for (int y = py0; y < py1; ++y) {
+            unsigned char *row = state.data() + size_t(y) * size_t(w);
+            for (int x = px0; x < px1; ++x)
+                if (row[x] != 1)
+                    row[x] = 2;
+        }
+    }
+
+    void fillCurveTrueBox(const Box &b) {
+        int px0, px1, py0, py1;
+        pixelRange(b, px0, px1, py0, py1);
+        const unsigned char found = curveUncertain ? 2 : 1;
+        for (int y = py0; y < py1; ++y) {
+            for (int x = px0; x < px1; ++x) {
+                const size_t p = size_t(y) * size_t(w) + size_t(x);
+                coverage[p] = 1.0f;
+                state[p] = found;
+            }
+        }
+    }
+
+    void addCurveSegment(double ax, double ay, double bx, double by) {
+        const double u0 = (ax - xmin) / dx;
+        const double v0 = (topY - ay) / dy;
+        const double u1 = (bx - xmin) / dx;
+        const double v1 = (topY - by) / dy;
+        const double sw = std::max(0.25, opt.curve_stroke_width);
+        const double radius = 0.5 * sw;
+        const double reach = radius + 0.5;
+        const int c0 = std::max(0, int(std::floor(std::min(u0, u1) - reach)));
+        const int c1 = std::min(w, int(std::ceil(std::max(u0, u1) + reach)) + 1);
+        const int r0 = std::max(0, int(std::floor(std::min(v0, v1) - reach)));
+        const int r1 = std::min(h, int(std::ceil(std::max(v0, v1) + reach)) + 1);
+        const double sx = u1 - u0;
+        const double sy = v1 - v0;
+        const double len2 = sx * sx + sy * sy;
+        const unsigned char found = curveUncertain ? 2 : 1;
+        for (int row = r0; row < r1; ++row) {
+            const double py = double(row) + 0.5;
+            for (int col = c0; col < c1; ++col) {
+                const double px = double(col) + 0.5;
+                double t = 0.0;
+                if (len2 > 0.0)
+                    t = std::clamp(((px - u0) * sx + (py - v0) * sy) / len2,
+                                   0.0, 1.0);
+                const double qx = u0 + t * sx;
+                const double qy = v0 + t * sy;
+                const double d = std::hypot(px - qx, py - qy);
+                const double cov = std::clamp(radius + 0.5 - d, 0.0, 1.0);
+                if (cov <= 0.0)
+                    continue;
+                const size_t p = size_t(row) * size_t(w) + size_t(col);
+                if (cov > coverage[p])
+                    coverage[p] = float(cov);
+                state[p] = found;
+            }
+        }
+    }
+
+    // Locate a sign change on one cell edge.  The cell is already known to be
+    // continuous; bisection supplies the crossing to well below one pixel
+    // without trusting a linear interpolation of two sign bits.
+    bool curveEdgeCrossing(double x0, double y0, int s0, double x1, double y1,
+                           int s1, double &ox, double &oy) {
+        if (s0 == 2 || s1 == 2)
+            return false;
+        const bool pos0 = s0 >= 0;
+        const bool pos1 = s1 >= 0;
+        if (pos0 == pos1)
+            return false;
+        if (s0 == 0) {
+            ox = x0;
+            oy = y0;
+            return true;
+        }
+        if (s1 == 0) {
+            ox = x1;
+            oy = y1;
+            return true;
+        }
+        for (int i = 0; i < 5; ++i) {
+            const double mx = 0.5 * (x0 + x1);
+            const double my = 0.5 * (y0 + y1);
+            bool ok = true;
+            const int sm = curveRawSign(mx, my, &ok);
+            if (!ok || sm == 2)
+                return false;
+            if (sm == 0) {
+                ox = mx;
+                oy = my;
+                return true;
+            }
+            if ((sm >= 0) == pos0) {
+                x0 = mx;
+                y0 = my;
+            } else {
+                x1 = mx;
+                y1 = my;
+            }
+        }
+        ox = 0.5 * (x0 + x1);
+        oy = 0.5 * (y0 + y1);
+        return true;
+    }
+
+    void splitCurveCell(const Box &b, int depthLeft) {
+        if (depthLeft <= 0 || timedOut || wasCancelled) {
+            markCurveUncertainBox(b);
+            return;
+        }
+        const double xm = 0.5 * (b.x0 + b.x1);
+        const double ym = 0.5 * (b.y0 + b.y1);
+        if (xm == b.x0 || xm == b.x1 || ym == b.y0 || ym == b.y1) {
+            markCurveUncertainBox(b);
+            return;
+        }
+        const Box children[4] = {
+            {b.x0, xm, b.y0, ym}, {xm, b.x1, b.y0, ym},
+            {b.x0, xm, ym, b.y1}, {xm, b.x1, ym, b.y1},
+        };
+        for (const Box &c : children)
+            traceCurveCell(c, depthLeft - 1, nullptr);
+    }
+
+    void traceCurveCell(const Box &b, int depthLeft, const int *rawIn) {
+        if (timedOut || wasCancelled)
+            return;
+        int raw[4];
+        if (rawIn != nullptr) {
+            std::memcpy(raw, rawIn, sizeof(raw));
+        } else {
+            raw[0] = curveRawSign(b.x0, b.y0, nullptr);
+            raw[1] = curveRawSign(b.x1, b.y0, nullptr);
+            raw[2] = curveRawSign(b.x1, b.y1, nullptr);
+            raw[3] = curveRawSign(b.x0, b.y1, nullptr);
+        }
+        bool unknown = false;
+        for (int i = 0; i < 4; ++i)
+            if (raw[i] == 2)
+                unknown = true;
+        if (unknown) {
+            // An undefined/undecidable corner does not itself mean there
+            // is a curve here.  A domain-guarded expression (arcsin outside
+            // [-1,1], x^x for x<0, an involution rewritten with 0/0) is
+            // definitely False over its undefined corners.  Ask the interval
+            // predicate first so empty domain regions do not turn into grey
+            // unresolved patches.
+            const Tri t = evalCurvePredicate(b);
+            if (t == Tri::False)
+                return;
+            if (t == Tri::True) {
+                fillCurveTrueBox(b);
+                return;
+            }
+            if (!curveContinuous(b))
+                return;
+            splitCurveCell(b, depthLeft);
+            return;
+        }
+        int sgn[4];
+        for (int i = 0; i < 4; ++i)
+            sgn[i] = raw[i] >= 0 ? 1 : -1;
+        const bool same = sgn[0] == sgn[1] && sgn[1] == sgn[2] &&
+                          sgn[2] == sgn[3];
+        if (same) {
+            const Tri t = evalCurvePredicate(b);
+            if (t == Tri::False)
+                return;
+            if (t == Tri::True) {
+                fillCurveTrueBox(b);
+                return;
+            }
+            splitCurveCell(b, depthLeft);
+            return;
+        }
+        if (!curveContinuous(b)) {
+            splitCurveCell(b, depthLeft);
+            return;
+        }
+        const double xs[4] = {b.x0, b.x1, b.x1, b.x0};
+        const double ys[4] = {b.y0, b.y0, b.y1, b.y1};
+        double px[4], py[4];
+        int np = 0;
+        for (int e = 0; e < 4; ++e) {
+            const int f = (e + 1) & 3;
+            if (sgn[e] == sgn[f])
+                continue;
+            double ox = 0.0, oy = 0.0;
+            if (!curveEdgeCrossing(xs[e], ys[e], raw[e], xs[f], ys[f], raw[f],
+                                   ox, oy)) {
+                // A corner that is exactly on the curve, or a precision
+                // failure, makes this cell ambiguous.  Refine rather than
+                // guessing which edges belong together.
+                splitCurveCell(b, depthLeft);
+                return;
+            }
+            px[np] = ox;
+            py[np] = oy;
+            ++np;
+        }
+        if (np == 2) {
+            addCurveSegment(px[0], py[0], px[1], py[1]);
+            return;
+        }
+        // Saddle cells (four crossings) need a topology decision; splitting
+        // resolves them without guessing.  Anything else is also ambiguous.
+        splitCurveCell(b, depthLeft);
+    }
+
+    void renderCurveImage() {
+        coverage.assign(size_t(w) * size_t(h), 0.0f);
+        std::fill(state.begin(), state.end(), 0);
+        if (!isEqualityCurveRelation())
+            return;
+        const int gw = w + 1;
+        const int gh = h + 1;
+        std::vector<signed char> signs(size_t(gw) * size_t(gh), 2);
+        bool aborted = false;
+        for (int row = 0; row < gh; ++row) {
+            const double y = (row == h) ? ymin : ymax - double(row) * dy;
+            for (int col = 0; col < gw; ++col) {
+                if (timedOut || wasCancelled ||
+                    (opt.cancelled && opt.cancelled())) {
+                    if (timedOut || wasCancelled || expired())
+                        timedOut = true;
+                    else
+                        wasCancelled = true;
+                    aborted = true;
+                    break;
+                }
+                const double x = (col == w) ? xmax : xmin + double(col) * dx;
+                bool ok = true;
+                const int s = curveRawSign(x, y, &ok);
+                signs[size_t(row) * size_t(gw) + size_t(col)] =
+                    ok ? static_cast<signed char>(s) : 2;
+            }
+            if (aborted)
+                break;
+        }
+        if (aborted) {
+            for (size_t i = 0; i < state.size(); ++i)
+                if (state[i] != 1)
+                    state[i] = 2;
+            return;
+        }
+        // Classify the cheap sign pattern of every cell first.  Cells that
+        // have a crossing (or an unknown/zero corner) are traced immediately.
+        // A cell whose four corners agree can only hide a curve when it is
+        // adjacent to one of those cells (two branches can enter and leave
+        // through the same edge); inspect that small fringe and leave the
+        // large same-sign background alone.
+        std::vector<unsigned char> kind(size_t(w) * size_t(h), 0);
+        for (int row = 0; row < h; ++row) {
+            for (int col = 0; col < w; ++col) {
+                const int raw[4] = {
+                    signs[size_t(row + 1) * size_t(gw) + size_t(col)],
+                    signs[size_t(row + 1) * size_t(gw) + size_t(col + 1)],
+                    signs[size_t(row) * size_t(gw) + size_t(col + 1)],
+                    signs[size_t(row) * size_t(gw) + size_t(col)],
+                };
+                unsigned char k = 0;
+                bool zero = false, unknown = false;
+                for (int i = 0; i < 4; ++i) {
+                    if (raw[i] == 2)
+                        unknown = true;
+                    else if (raw[i] == 0)
+                        zero = true;
+                }
+                if (unknown || zero) {
+                    k = 3;
+                } else {
+                    const int s0 = raw[0] >= 0 ? 1 : -1;
+                    bool mixed = false;
+                    for (int i = 1; i < 4; ++i)
+                        if ((raw[i] >= 0 ? 1 : -1) != s0)
+                            mixed = true;
+                    k = mixed ? 1 : 0;
+                }
+                kind[size_t(row) * size_t(w) + size_t(col)] = k;
+            }
+        }
+        // Deep enough that cells left ambiguous on the initial output grid
+        // can be resolved instead of turning into grey bands.  Refinement is
+        // lazy: only cells that stay undecided split, so ordinary regions pay
+        // nothing.  The dense test view resolves fully at this depth in a few
+        // seconds instead of the 20+ seconds the old AA=3 supersampling took.
+        const int kRefine = 8;
+        const int neighborRadius = 1;
+        for (int row = 0; row < h; ++row) {
+            const double y1 = ymax - double(row) * dy;
+            const double y0 = (row + 1 == h) ? ymin : ymax - double(row + 1) * dy;
+            for (int col = 0; col < w; ++col) {
+                if (timedOut || wasCancelled) {
+                    for (int r = row; r < h; ++r) {
+                        const int first = (r == row) ? col : 0;
+                        for (int c = first; c < w; ++c) {
+                            const size_t p = size_t(r) * size_t(w) + size_t(c);
+                            if (state[p] != 1)
+                                state[p] = 2;
+                        }
+                    }
+                    return;
+                }
+                const double x0 = (col == 0) ? xmin : xmin + double(col) * dx;
+                const double x1 = (col + 1 == w) ? xmax
+                                                 : xmin + double(col + 1) * dx;
+                const int raw[4] = {
+                    signs[size_t(row + 1) * size_t(gw) + size_t(col)],
+                    signs[size_t(row + 1) * size_t(gw) + size_t(col + 1)],
+                    signs[size_t(row) * size_t(gw) + size_t(col + 1)],
+                    signs[size_t(row) * size_t(gw) + size_t(col)],
+                };
+                const size_t id = size_t(row) * size_t(w) + size_t(col);
+                if (kind[id] == 0) {
+                    bool nearCurve = neighborRadius >= 1000;
+                    if (!nearCurve) {
+                        for (int dr = -neighborRadius; dr <= neighborRadius && !nearCurve; ++dr) {
+                            for (int dc = -neighborRadius; dc <= neighborRadius; ++dc) {
+                                const int rr = row + dr;
+                                const int cc = col + dc;
+                                if (rr < 0 || rr >= h || cc < 0 || cc >= w)
+                                    continue;
+                                if (kind[size_t(rr) * size_t(w) + size_t(cc)] != 0) {
+                                    nearCurve = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!nearCurve)
+                        continue;
+                }
+                traceCurveCell(Box{x0, x1, y0, y1}, kRefine, raw);
+            }
+        }
     }
 
     // Sample the relation at a single point. Used for the "there exists a
@@ -391,13 +790,7 @@ struct Renderer {
         return res;
     }
 
-    bool ivtForEquality(const Expr &eq, const Box &b) {
-        if (eq.kind != NodeKind::Eq || eq.args.size() != 2)
-            return false;
-        const Expr &left = *eq.args[0];
-        const Expr &right = *eq.args[1];
-        if (!exprContinuousOnBox(left, b) || !exprContinuousOnBox(right, b))
-            return false;
+    const Expr &equalityDiff(const Expr &eq) {
         auto cached = ivtDiffs.find(&eq);
         if (cached == ivtDiffs.end()) {
             auto diff = std::make_shared<Expr>();
@@ -406,7 +799,17 @@ struct Renderer {
             diff->args.push_back(eq.args[1]);
             cached = ivtDiffs.emplace(&eq, diff).first;
         }
-        const Expr &diffExpr = *cached->second;
+        return *cached->second;
+    }
+
+    bool ivtForEquality(const Expr &eq, const Box &b) {
+        if (eq.kind != NodeKind::Eq || eq.args.size() != 2)
+            return false;
+        const Expr &left = *eq.args[0];
+        const Expr &right = *eq.args[1];
+        if (!exprContinuousOnBox(left, b) || !exprContinuousOnBox(right, b))
+            return false;
+        const Expr &diffExpr = equalityDiff(eq);
         // A 3x3 grid keeps thin curves continuous.  Corner-only sampling was
         // measured to lose pixels (10 golden cases, 5-50 each) and an
         // adaptive corner-then-midpoint order changed results without saving
@@ -777,8 +1180,12 @@ struct Renderer {
 
     void run(RenderResult &res) {
         const unsigned long long tRun0 = stats ? rdtscNow() : 0;
-        Box rootBox{xmin, xmax, ymin, ymax};
-        renderBox(rootBox, startDepth);
+        if (curveMode) {
+            renderCurveImage();
+        } else {
+            Box rootBox{xmin, xmax, ymin, ymax};
+            renderBox(rootBox, startDepth);
+        }
         int nt = 0, nf = 0, nu = 0;
         for (unsigned char s : state) {
             if (s == 1) ++nt;
@@ -833,12 +1240,15 @@ struct Renderer {
             const unsigned char s = state[i];
             const size_t p = i * 4;
             if (s == 1) {
-                res.rgba[p + 3] = 255;
+                res.rgba[p + 3] = (curveMode && i < coverage.size())
+                    ? static_cast<unsigned char>(std::clamp(
+                          int(255.0f * coverage[i] + 0.5f), 0, 255))
+                    : 255;
             } else if (s == 2) {
                 res.rgba[p + 3] = 105;
             }
         }
-        if (opt.antialias > 1)
+        if (opt.antialias > 1 && !curveMode)
             shadeUncertainPixels(res, opt.antialias, opt.preview_antialias);
         // Shading evaluates the relation again; if the budget ran out there,
         // the result must not still claim to be complete.
@@ -951,11 +1361,14 @@ struct Renderer {
             const unsigned char s = state[i];
             const size_t p = i * 4;
             if (s == 1)
-                res.rgba[p + 3] = 255;
+                res.rgba[p + 3] = (curveMode && i < coverage.size())
+                    ? static_cast<unsigned char>(std::clamp(
+                          int(255.0f * coverage[i] + 0.5f), 0, 255))
+                    : 255;
             else if (s == 2)
                 res.rgba[p + 3] = 105;
         }
-        if (shade && opt.antialias > 1)
+        if (shade && opt.antialias > 1 && !curveMode)
             shadeUncertainPixels(res, opt.antialias, opt.preview_antialias);
         // Shading evaluates the relation again; if the budget ran out there,
         // the result must not still claim to be complete.
@@ -1053,6 +1466,25 @@ struct Renderer {
 
     bool runProgressive(RenderResult &res, double targetPercent,
                         RenderProgressFn progress, void *user) {
+        if (curveMode) {
+            // The geometric stroke renderer is already antialiased at output
+            // resolution.  Emit its final state as the progressive result;
+            // the GUI keeps the previous frame visible while this runs.
+            (void)targetPercent;
+            renderCurveImage();
+            populateResult(res, timedOut, false);
+            if (timedOut)
+                res.stop_reason = StopReason::Timeout;
+            else if (wasCancelled)
+                res.stop_reason = StopReason::Cancelled;
+            else if (res.pixels_uncertain > 0)
+                res.stop_reason = StopReason::LeafLimit;
+            else
+                res.stop_reason = StopReason::FrontierExhausted;
+            if (progress)
+                progress(res, user);
+            return true;
+        }
         resolvedTrue.clear();
         resolvedUncertain.clear();
         resolvedTruePixels.clear();
@@ -1177,9 +1609,150 @@ struct Renderer {
 } // namespace
 
 namespace {
+std::shared_ptr<Expr> makeExpr(NodeKind kind,
+                               std::vector<std::shared_ptr<Expr>> args = {}) {
+    auto e = std::make_shared<Expr>();
+    e->kind = kind;
+    e->args = std::move(args);
+    int h = 1;
+    for (const auto &a : e->args)
+        if (a && a->height + 1 > h)
+            h = a->height + 1;
+    e->height = h;
+    return e;
+}
+
+std::shared_ptr<Expr> makeNumber(double v) {
+    auto e = makeExpr(NodeKind::Number);
+    e->number = v;
+    return e;
+}
+
+bool containsDivision(const Expr *e) {
+    if (!e)
+        return false;
+    if (e->kind == NodeKind::Div)
+        return true;
+    for (const auto &a : e->args)
+        if (containsDivision(a.get()))
+            return true;
+    return false;
+}
+
+// A rational AST: num / den, where a null den means 1.  Functions that
+// contain a division below an opaque node (sin(1/x), sqrt(1/x), ...) are
+// rejected instead of rewritten, so this only clears denominators that are
+// part of the top-level rational expression.
+struct RationalExpr {
+    std::shared_ptr<Expr> num;
+    std::shared_ptr<Expr> den;
+};
+
+std::shared_ptr<Expr> mulRationalPart(const std::shared_ptr<Expr> &a,
+                                       const std::shared_ptr<Expr> &b) {
+    if (!a)
+        return b;
+    if (!b)
+        return a;
+    return makeExpr(NodeKind::Mul, {a, b});
+}
+
+bool toRational(const std::shared_ptr<Expr> &e, RationalExpr &out) {
+    if (!e)
+        return false;
+    switch (e->kind) {
+    case NodeKind::Div: {
+        RationalExpr a, b;
+        if (!toRational(e->args[0], a) || !toRational(e->args[1], b))
+            return false;
+        out.num = mulRationalPart(a.num, b.den);
+        out.den = mulRationalPart(a.den, b.num);
+        return true;
+    }
+    case NodeKind::Mul: {
+        RationalExpr a, b;
+        if (!toRational(e->args[0], a) || !toRational(e->args[1], b))
+            return false;
+        out.num = mulRationalPart(a.num, b.num);
+        out.den = mulRationalPart(a.den, b.den);
+        return true;
+    }
+    case NodeKind::Add:
+    case NodeKind::Sub: {
+        RationalExpr a, b;
+        if (!toRational(e->args[0], a) || !toRational(e->args[1], b))
+            return false;
+        const NodeKind op = e->kind;
+        std::shared_ptr<Expr> left = mulRationalPart(a.num, b.den);
+        std::shared_ptr<Expr> right = mulRationalPart(b.num, a.den);
+        out.num = makeExpr(op, {left, right});
+        out.den = mulRationalPart(a.den, b.den);
+        return true;
+    }
+    case NodeKind::Neg: {
+        RationalExpr a;
+        if (!toRational(e->args[0], a))
+            return false;
+        out.num = makeExpr(NodeKind::Neg, {a.num});
+        out.den = a.den;
+        return true;
+    }
+    default:
+        for (const auto &a : e->args)
+            if (containsDivision(a.get()))
+                return false;
+        out.num = e;
+        out.den.reset();
+        return true;
+    }
+}
+
+// Rewrite an equality with a top-level denominator into F(x,y) = 0.  The
+// curve renderer otherwise treats a box that also contains a pole as
+// undefined and leaves a hole there, even when a real branch crosses it.
+// This is an algebraic normalisation: points where the original denominator
+// is zero are no longer excluded, so a relation whose cleared form has a
+// component on that line can gain isolated points or a spurious branch there.
+Relation clearEqualityDenominators(const Relation &rel) {
+    if (!rel.root || rel.root->kind != NodeKind::Eq)
+        return rel;
+    if (!containsDivision(rel.root.get()))
+        return rel;
+    RationalExpr l, r;
+    if (!toRational(rel.root->args[0], l) ||
+        !toRational(rel.root->args[1], r))
+        return rel;
+    std::shared_ptr<Expr> left = mulRationalPart(l.num, r.den);
+    std::shared_ptr<Expr> right = mulRationalPart(r.num, l.den);
+    if (!left || !right)
+        return rel;
+    Relation out;
+    // Keep it as Eq(left, right): wrapping it as Eq(Sub(left,right), 0)
+    // adds an extra node to every point evaluation and every interval
+    // query for no benefit.
+    out.root = makeExpr(NodeKind::Eq, {left, right});
+    return out;
+}
+
 // Single-pass render.  Validation, threading and antialiasing belong to
 // renderRelation; this only fills `out` for the options it is handed.
-bool renderCore(const Relation &rel, const RenderOptions &opts, RenderResult &out) {
+bool renderCore(const Relation &relIn, const RenderOptions &opts, RenderResult &out) {
+    Relation normalized;
+    const Relation *use = &relIn;
+    // A top-level denominator creates a pole line.  The geometric curve
+    // renderer cannot prove continuity across that line and leaves holes in
+    // any branch that crosses it, so normalise the equality to F(x,y)=0 by
+    // clearing denominators.  GQ_CLEAR_DENOMS=0 restores the raw AST for
+    // debugging.
+    bool clearDenoms = true;
+    if (const char *v = std::getenv("GQ_CLEAR_DENOMS"))
+        if (*v && std::string(v) == "0")
+            clearDenoms = false;
+    if (clearDenoms) {
+        normalized = clearEqualityDenominators(relIn);
+        use = &normalized;
+    }
+    const Relation &rel = *use;
     out = RenderResult{};
     if (!rel.root)
         return false;
@@ -1344,6 +1917,19 @@ bool renderRelation(const Relation &rel, const RenderOptions &opts, RenderResult
     // Antialiasing supersamples: the relation is rendered at width*aa by
     // height*aa and every output pixel averages its aa*aa sub-samples.
     int aa = opts.antialias < 1 ? 1 : (opts.antialias > 4 ? 4 : opts.antialias);
+    // The geometric curve renderer already antialiases its one-pixel stroke
+    // in output space.  Supersampling it as well would both waste aa*aa
+    // work and discard the per-subpixel coverage in the averaging loop
+    // below (which only counts state==1).  Render once at output resolution.
+    if (aa > 1 && rel.root && rel.root->kind == NodeKind::Eq &&
+        !exprUsesGcd(rel.root.get())) {
+        RenderOptions direct = opts;
+        direct.antialias = 1;
+        if (!renderCore(rel, direct, out))
+            return false;
+        out.antialias_applied = aa;
+        return true;
+    }
     // A fine sub-sample costs 4 bytes of RGBA plus 1 byte of verdict,
     // so 128M sub-samples peak at roughly 640 MB: enough for a 4096x4096
     // export at 2x, while an 8192x8192 export drops to 1x instead of
@@ -1367,6 +1953,7 @@ bool renderRelation(const Relation &rel, const RenderOptions &opts, RenderResult
     fine.preview_antialias = false;
     fine.leaf_refine = false;
     fine.keep_state = true;
+    fine.curve_stroke_width = double(aa);
     fine.max_depth = opts.max_depth + (aa == 2 ? 1 : 2);
     fine.width = opts.width * aa;
     fine.height = opts.height * aa;
@@ -1447,7 +2034,20 @@ bool renderRelationProgressive(const Relation &rel, const RenderOptions &opts,
     if (opts.width < 1 || opts.height < 1 || opts.width > kMaxRenderSize ||
         opts.height > kMaxRenderSize)
         return false;
-    Renderer renderer(rel, opts);
+    // The preview path must use the same algebraic normalisation as the
+    // complete renderer; otherwise a denominator makes every dense view
+    // exhaust its budget in the progressive front end.
+    Relation normalized;
+    const Relation *use = &rel;
+    bool clearDenoms = true;
+    if (const char *v = std::getenv("GQ_CLEAR_DENOMS"))
+        if (*v && std::string(v) == "0")
+            clearDenoms = false;
+    if (clearDenoms) {
+        normalized = clearEqualityDenominators(rel);
+        use = &normalized;
+    }
+    Renderer renderer(*use, opts);
     return renderer.runProgressive(out, target_percent, progress, user);
 }
 

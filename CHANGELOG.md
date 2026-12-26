@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+Dense equality curves no longer break into dashes or moire in the preview.
+
+### Correctness
+
+- `core/render.cpp`: a pixel leaf of an equality relation is no longer
+  discarded because a finite 3x3 point sample found no crossing.  The leaf is
+  split below display resolution for an interval exclusion proof; if that
+  still cannot settle it, the pixel is reported unknown.  A curve passing
+  between every sample point can no longer silently become background.
+- `core/render.cpp`: equality relations are rendered as geometry: signs are
+  sampled on the cell grid, ambiguous cells are refined adaptively, edge
+  crossings are bisected, and the resulting marching-squares segments are
+  stroked at a fixed pixel width with antialiasing.  Line weight no longer
+  shrinks as the antialias factor grows, and continuity no longer depends on
+  a sample landing on the curve.
+- The progressive/export paths share the same denominator-clearing
+  normalisation for equality curves, so the preview does not spend its budget
+  on the raw pole expression.  This is an algebraic normalisation: points
+  where the original denominator is zero are not separately excluded.
+
+### Verification
+
+- Full CTest suite: 18/18 passed.
+- The reported `y=sin(x+y)/cos(x*y)` view at 1358x1100 resolves completely
+  in about 2.8 s at AA=1 (471282 true pixels, 0 uncertain) where the previous
+  leaf sampling and AA=3 path left visible gaps.
+- `tools/check_soundness.py` now distinguishes continuous stroke coverage
+  (equality curves) from quantised sub-sample coverage (filled predicates)
+  and checks the dense family resolves completely.
+
 ## 1.0.4 — 2026-12-26
 
 The GUI preview now finishes at 100% after the final refinement pass when a

@@ -46,14 +46,36 @@ def render_aa(relation, rng, size, out_dir, extra=None):
 
 def main():
     with tempfile.TemporaryDirectory() as td:
-        # 1. Antialiased alpha may only count proven sub-samples: with aa=2
-        #    each alpha is k/4 of 255, never the old undecided +128 trick.
+        # 1. Equality curves are stroked from extracted geometry, so their
+        #    alpha is a continuous coverage value.  Filled predicates still
+        #    count proven sub-samples: with aa=2 each alpha is k/4 of 255,
+        #    never the old undecided +128 trick.
         r, data = render_aa('x^2+y^2=25', (-6, 6, -6, 6), 80, td)
+        vals = set(data)
+        check(r.returncode == 0 and len(data) == 80 * 80,
+              'curve aa alpha raw written')
+        check(vals <= set(range(256)) and any(0 < v < 255 for v in vals),
+              'curve aa produces continuous intermediate coverage')
+
+        r, data = render_aa('x^2+y^2<25', (-6, 6, -6, 6), 80, td)
         allowed = {0, 64, 128, 191, 255}
         vals = set(data)
-        check(r.returncode == 0 and len(data) == 80 * 80, 'aa alpha raw written')
-        check(vals <= allowed, 'aa alpha is a multiple of 1/4 (%s)' % sorted(vals))
-        check(any(v not in (0, 255) for v in vals), 'aa produces intermediate coverage')
+        check(r.returncode == 0 and len(data) == 80 * 80,
+              'filled aa alpha raw written')
+        check(vals <= allowed,
+              'filled aa alpha is a multiple of 1/4 (%s)' % sorted(vals))
+        check(any(v not in (0, 255) for v in vals),
+              'filled aa produces intermediate coverage')
+
+        # 1b. A dense family of implicit branches must render completely.
+        #     The old point-sampled leaf dropped segments near the poles even
+        #     at high supersampling; the geometric curve renderer closes them.
+        r, data = render_aa('y=sin(x+y)/cos(x*y)', (-20, 20, -20, 20), 320, td)
+        check(r.returncode == 0 and len(data) == 320 * 320 and
+              any(b > 0 for b in data),
+              'dense implicit curve family renders')
+        check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
+              'dense implicit curve family resolves completely')
 
         # 2. A relation false everywhere must paint nothing at all.
         r, data = render_aa('x^2+y^2 = -1', (-3, 3, -3, 3), 48, td)
