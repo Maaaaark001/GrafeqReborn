@@ -86,12 +86,14 @@ def main():
         check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
               'unsatisfiable cleared relation is still complete')
 
-        # A denominator factor hidden in a sum is not cancelled symbolically;
-        # the domain guard still prevents its zero line from being stroked as
-        # a proven curve (only an explicit uncertain marker may remain there).
+        # A denominator factor hidden in a sum must be factored out and
+        # cancelled too.  y = (x*y + x)/x is y = y + 1, unsatisfiable; the
+        # spurious x=0 line must not even survive as false ink.
         r, data = render_aa('y = (x*y + x)/x', (-1, 1, -1, 1), 80, td)
-        check(r.returncode == 0 and 'true=0' in r.stdout,
-              'uncancelled denominator branch is not painted as true')
+        check(r.returncode == 0 and all(b == 0 for b in data),
+              'sum-hidden denominator factor leaves no spurious branch')
+        check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
+              'sum-hidden cancelled relation is still complete')
 
         # 2. A relation false everywhere must paint nothing at all.
         r, data = render_aa('x^2+y^2 = -1', (-3, 3, -3, 3), 48, td)

@@ -22,7 +22,9 @@ Dense equality curves no longer break into dashes or moire in the preview.
   on the raw pole expression.  Original denominators are carried on the
   `Relation` as nonzero domain predicates and checked before any traced
   segment is stroked; identical rational factors are cancelled first (with
-  the domain retained), so a cancelled factor such as x/x cannot add a
+  the domain retained), and factors common to both terms of a sum or
+  subtraction are pulled out before cancellation.  A cancelled factor such
+  as x/x, whether literal or hidden in `(x*y + x)/x`, therefore cannot add a
   spurious line.  Points thrown away by cancellation remain excluded.
 
 ### Verification
@@ -33,9 +35,9 @@ Dense equality curves no longer break into dashes or moire in the preview.
   leaf sampling and AA=3 path left visible gaps.
 - `tools/check_soundness.py` now distinguishes continuous stroke coverage
   (equality curves) from quantised sub-sample coverage (filled predicates),
-  checks the dense family resolves completely, and checks that
-  `y = (x*y)/x + 1` paints nothing after cancellation (no spurious x=0
-  branch).
+  checks the dense family resolves completely, and checks that both
+  `y = (x*y)/x + 1` and `y = (x*y + x)/x` paint nothing after cancellation
+  (no spurious x=0 branch, literal or hidden in a sum).
 
 ## 1.0.4 — 2026-12-26
 

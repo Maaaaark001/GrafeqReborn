@@ -1730,6 +1730,61 @@ std::shared_ptr<Expr> productOf(
     return out;
 }
 
+// Pull a factor that appears in every term of a sum/subtraction out in front.
+// This catches denominators hidden in a sum, such as (x*y + x)/x, which the
+// multiplicative cancellation below would otherwise miss.
+std::shared_ptr<Expr> factorCommonFromSum(const std::shared_ptr<Expr> &e) {
+    if (!e || (e->kind != NodeKind::Add && e->kind != NodeKind::Sub) ||
+        e->args.size() != 2)
+        return e;
+    std::vector<std::shared_ptr<Expr>> terms[2];
+    for (int i = 0; i < 2; ++i)
+        productFactors(e->args[std::size_t(i)], terms[i]);
+    if (terms[0].empty() || terms[1].empty())
+        return e;
+    std::vector<std::shared_ptr<Expr>> common;
+    std::vector<char> used1(terms[1].size(), 0);
+    for (const auto &f : terms[0]) {
+        if (!f)
+            continue;
+        for (size_t j = 0; j < terms[1].size(); ++j) {
+            if (!used1[j] && terms[1][j] &&
+                exprStructurallyEqual(*f, *terms[1][j])) {
+                common.push_back(f);
+                used1[j] = 1;
+                break;
+            }
+        }
+    }
+    if (common.empty())
+        return e;
+    std::vector<std::shared_ptr<Expr>> residual[2];
+    for (int i = 0; i < 2; ++i) {
+        std::vector<char> consumed(common.size(), 0);
+        for (const auto &f : terms[i]) {
+            bool isCommon = false;
+            for (size_t k = 0; k < common.size(); ++k) {
+                if (!consumed[k] && f && common[k] &&
+                    exprStructurallyEqual(*f, *common[k])) {
+                    consumed[k] = 1;
+                    isCommon = true;
+                    break;
+                }
+            }
+            if (!isCommon)
+                residual[i].push_back(f);
+        }
+    }
+    std::shared_ptr<Expr> a = productOf(residual[0]);
+    std::shared_ptr<Expr> b = productOf(residual[1]);
+    if (!a)
+        a = makeNumber(1.0);
+    if (!b)
+        b = makeNumber(1.0);
+    std::shared_ptr<Expr> residualSum = makeExpr(e->kind, {a, b});
+    return makeExpr(NodeKind::Mul, {productOf(common), residualSum});
+}
+
 // Cancel identical multiplicative factors in a rational subtree, keeping the
 // original denominator expressions as domain constraints separately.  This
 // is what removes an algebraic x=0 component from (x*y)/x before clearing:
@@ -1738,6 +1793,8 @@ std::shared_ptr<Expr> productOf(
 void reduceRational(RationalExpr &r) {
     if (!r.num || !r.den)
         return;
+    r.num = factorCommonFromSum(r.num);
+    r.den = factorCommonFromSum(r.den);
     std::vector<std::shared_ptr<Expr>> nf, df;
     productFactors(r.num, nf);
     productFactors(r.den, df);
