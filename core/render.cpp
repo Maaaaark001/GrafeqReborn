@@ -409,14 +409,17 @@ struct Renderer {
 
     // A traced segment only exists on the original relation's domain.  The
     // cell-wide predicate settles the common case; where the cell straddles
-    // a cleared pole, sample along the segment so a cancelled denominator
-    // factor cannot turn its zero line into a spurious solid branch.  A
-    // segment that is not proven valid is dropped, never drawn as a guess.
+    // a cleared pole, check points along the segment.  When neither the cell
+    // nor any point is decided, report ambiguity so the caller can refine the
+    // cell instead of rejecting a branch that merely runs close to a pole.
     bool curveSegmentOnDomain(const Box &cell,
                               double ax, double ay,
-                              double bx, double by) const {
+                              double bx, double by, bool &ambiguous) const {
+        ambiguous = false;
         if (rel.domainPredicates.empty())
             return true;
+        // Every denominator is nonzero over the whole cell: use the segment.
+        bool allCellTrue = true;
         for (const auto &p : rel.domainPredicates) {
             // The double-interval pre-pass decides almost every cell and
             // point without Arb.  Anything it leaves open is retried by the
@@ -426,33 +429,46 @@ struct Renderer {
                 d = evalBool(*p, cell);
             if (d == Tri::False)
                 return false;
-            if (d == Tri::True)
-                continue;
-            for (int k = 0; k <= 4; ++k) {
-                const double t = 0.25 * double(k);
-                const double x = ax + (bx - ax) * t;
-                const double y = ay + (by - ay) * t;
-                // The crossing was located by a fixed number of bisections,
-                // so its coordinate can sit up to a small fraction of a
-                // pixel away from a pole.  A zero-width sample would let an
-                // unaligned spurious branch pass the nonzero test by
-                // floating-point luck.  Grow the sample by a conservative
-                // fraction of a pixel so anything within tracing error of a
-                // zero denominator is rejected, not certified.
-                // Match the 12-step bisection bracket above: a point can be
-                // about cell/4096 away from its true crossing, and the cell
-                // is at most one pixel wide.
-                const double padx = std::fabs(dx) / 2048.0;
-                const double pady = std::fabs(dy) / 2048.0;
-                const Box q{x - padx, x + padx, y - pady, y + pady};
+            if (d != Tri::True) {
+                allCellTrue = false;
+            }
+        }
+        if (allCellTrue)
+            return true;
+        // A genuine branch can cross a pole at a single point; rejecting the
+        // whole pixel segment around that point leaves multi-pixel gaps in a
+        // dense family.  Accept the segment when at least one point on it is
+        // provably in every denominator's nonzero domain.  The probe box is
+        // widened by the bisection error so a spurious segment lying on the
+        // pole cannot be certified by a rounding offset.  A segment that lies
+        // entirely on the pole has no valid probe and is dropped.
+        // The crossings were placed inside this cell by a 12-step
+        // bisection: their absolute error is cell / 4096, not image pixel /
+        // 4096.  Scaling the probe padding by the cell keeps the interval
+        // tight enough to certify branches that run very close to a pole; a
+        // whole-pixel padding rejected those as "possibly zero".
+        const double padx = (cell.x1 - cell.x0) / 2048.0;
+        const double pady = (cell.y1 - cell.y0) / 2048.0;
+        for (int k = 1; k <= 7; ++k) {
+            const double t = double(k) / 8.0;
+            const double x = ax + (bx - ax) * t;
+            const double y = ay + (by - ay) * t;
+            const Box q{x - padx, x + padx, y - pady, y + pady};
+            bool valid = true;
+            for (const auto &p : rel.domainPredicates) {
                 Tri at = evalBoolFast(*p, q);
                 if (at == Tri::Unknown)
                     at = evalBool(*p, q);
-                if (at != Tri::True)
-                    return false;
+                if (at != Tri::True) {
+                    valid = false;
+                    break;
+                }
             }
+            if (valid)
+                return true;
         }
-        return true;
+        ambiguous = true;
+        return false;
     }
 
     void addCurveSegment(double ax, double ay, double bx, double by) {
@@ -545,6 +561,27 @@ struct Renderer {
 
     void splitCurveCell(const Box &b, int depthLeft) {
         if (depthLeft <= 0 || timedOut || wasCancelled) {
+            // A cell that reached the refinement limit while a denominator
+            // is still not proven nonzero is dropped rather than painted as
+            // an uncertain band.  An undefined pole is not a branch and a
+            // grey stripe along it would read as one; every genuine branch
+            // that is resolvable away from the pole has already been refined
+            // or emitted.  This also suppresses even-multiplicity spurious
+            // components such as x^2 = 0 on x = 0.
+            if (!rel.domainPredicates.empty()) {
+                bool domainTrue = true;
+                for (const auto &p : rel.domainPredicates) {
+                    Tri d = evalBoolFast(*p, b);
+                    if (d == Tri::Unknown)
+                        d = evalBool(*p, b);
+                    if (d != Tri::True) {
+                        domainTrue = false;
+                        break;
+                    }
+                }
+                if (!domainTrue)
+                    return;
+            }
             markCurveUncertainBox(b);
             return;
         }
@@ -639,8 +676,12 @@ struct Renderer {
             ++np;
         }
         if (np == 2) {
-            if (curveSegmentOnDomain(b, px[0], py[0], px[1], py[1]))
+            bool ambiguous = false;
+            if (curveSegmentOnDomain(b, px[0], py[0], px[1], py[1],
+                                     ambiguous))
                 addCurveSegment(px[0], py[0], px[1], py[1]);
+            else if (ambiguous && depthLeft > 0 && !timedOut && !wasCancelled)
+                splitCurveCell(b, depthLeft);
             return;
         }
         // Saddle cells (four crossings) need a topology decision; splitting
@@ -684,49 +725,17 @@ struct Renderer {
                     state[i] = 2;
             return;
         }
-        // Classify the cheap sign pattern of every cell first.  Cells that
-        // have a crossing (or an unknown/zero corner) are traced immediately.
-        // A cell whose four corners agree can only hide a curve when it is
-        // adjacent to one of those cells (two branches can enter and leave
-        // through the same edge); inspect that small fringe and leave the
-        // large same-sign background alone.
-        std::vector<unsigned char> kind(size_t(w) * size_t(h), 0);
-        for (int row = 0; row < h; ++row) {
-            for (int col = 0; col < w; ++col) {
-                const int raw[4] = {
-                    signs[size_t(row + 1) * size_t(gw) + size_t(col)],
-                    signs[size_t(row + 1) * size_t(gw) + size_t(col + 1)],
-                    signs[size_t(row) * size_t(gw) + size_t(col + 1)],
-                    signs[size_t(row) * size_t(gw) + size_t(col)],
-                };
-                unsigned char k = 0;
-                bool zero = false, unknown = false;
-                for (int i = 0; i < 4; ++i) {
-                    if (raw[i] == 2)
-                        unknown = true;
-                    else if (raw[i] == 0)
-                        zero = true;
-                }
-                if (unknown || zero) {
-                    k = 3;
-                } else {
-                    const int s0 = raw[0] >= 0 ? 1 : -1;
-                    bool mixed = false;
-                    for (int i = 1; i < 4; ++i)
-                        if ((raw[i] >= 0 ? 1 : -1) != s0)
-                            mixed = true;
-                    k = mixed ? 1 : 0;
-                }
-                kind[size_t(row) * size_t(w) + size_t(col)] = k;
-            }
-        }
+        // Every cell goes to the interval predicate: a cell whose corners
+        // agree can still hide an even number of branches (two branches
+        // entering and leaving through the same edge, or an entire
+        // high-frequency family).  Skipping cells whose neighbours showed no
+        // crossing left blank diagonal swathes in off-axis dense views.
         // Deep enough that cells left ambiguous on the initial output grid
         // can be resolved instead of turning into grey bands.  Refinement is
         // lazy: only cells that stay undecided split, so ordinary regions pay
         // nothing.  The dense test view resolves fully at this depth in a few
         // seconds instead of the 20+ seconds the old AA=3 supersampling took.
         const int kRefine = 8;
-        const int neighborRadius = 1;
         for (int row = 0; row < h; ++row) {
             const double y1 = ymax - double(row) * dy;
             const double y0 = (row + 1 == h) ? ymin : ymax - double(row + 1) * dy;
@@ -751,26 +760,6 @@ struct Renderer {
                     signs[size_t(row) * size_t(gw) + size_t(col + 1)],
                     signs[size_t(row) * size_t(gw) + size_t(col)],
                 };
-                const size_t id = size_t(row) * size_t(w) + size_t(col);
-                if (kind[id] == 0) {
-                    bool nearCurve = neighborRadius >= 1000;
-                    if (!nearCurve) {
-                        for (int dr = -neighborRadius; dr <= neighborRadius && !nearCurve; ++dr) {
-                            for (int dc = -neighborRadius; dc <= neighborRadius; ++dc) {
-                                const int rr = row + dr;
-                                const int cc = col + dc;
-                                if (rr < 0 || rr >= h || cc < 0 || cc >= w)
-                                    continue;
-                                if (kind[size_t(rr) * size_t(w) + size_t(cc)] != 0) {
-                                    nearCurve = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (!nearCurve)
-                        continue;
-                }
                 traceCurveCell(Box{x0, x1, y0, y1}, kRefine, raw);
             }
         }
@@ -1731,9 +1720,24 @@ void productFactors(const std::shared_ptr<Expr> &e,
     if (e->kind == NodeKind::Mul) {
         for (const auto &a : e->args)
             productFactors(a, out);
-    } else {
-        out.push_back(e);
+        return;
     }
+    // A positive integer power is a repeated factor.  Expanding bounded
+    // small powers lets a sum such as x*y + x^2 expose the x shared with a
+    // denominator; without this x^2 and x look like unrelated factors.
+    if (e->kind == NodeKind::Pow && e->args.size() == 2 &&
+        e->args[1] && e->args[1]->kind == NodeKind::Number) {
+        const double exponent = e->args[1]->number;
+        if (exponent >= 1.0 && exponent <= 32.0 && exponent == std::floor(exponent)) {
+            std::vector<std::shared_ptr<Expr>> base;
+            productFactors(e->args[0], base);
+            for (int i = 0; i < int(exponent); ++i)
+                for (const auto &f : base)
+                    out.push_back(f);
+            return;
+        }
+    }
+    out.push_back(e);
 }
 
 std::shared_ptr<Expr> productOf(
@@ -1903,6 +1907,125 @@ void collectDenominators(const Expr *e,
         collectDenominators(a.get(), out);
 }
 
+// Conservative totality check for additive term cancellation.  Removing a
+// term across the two sides of an equality is valid on the whole plane only
+// when the term is defined there; otherwise the original equation could be
+// false because that term is undefined while the cancelled form holds.
+bool exprTotalOnReals(const Expr *e) {
+    if (!e)
+        return false;
+    switch (e->kind) {
+    case NodeKind::Number:
+    case NodeKind::Pi:
+    case NodeKind::E:
+    case NodeKind::Var: return true;
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Neg:
+    case NodeKind::Abs:
+    case NodeKind::Sin:
+    case NodeKind::Cos:
+    case NodeKind::Exp:
+    case NodeKind::Atan:
+    case NodeKind::Sinh:
+    case NodeKind::Cosh:
+    case NodeKind::Tanh:
+    case NodeKind::Floor:
+    case NodeKind::Ceil:
+    case NodeKind::Round:
+    case NodeKind::RoundDown:
+    case NodeKind::Trunc:
+    case NodeKind::Sign:
+    case NodeKind::Min:
+    case NodeKind::Max:
+    case NodeKind::MinN:
+    case NodeKind::MaxN:
+    case NodeKind::Sinc:
+    case NodeKind::If: {
+        if (e->args.empty())
+            return false;
+        for (const auto &a : e->args)
+            if (!exprTotalOnReals(a.get()))
+                return false;
+        return true;
+    }
+    case NodeKind::Pow: {
+        if (e->args.size() != 2 || !exprTotalOnReals(e->args[0].get()) ||
+            !e->args[1] || e->args[1]->kind != NodeKind::Number)
+            return false;
+        const double exponent = e->args[1]->number;
+        return exponent >= 0.0 && exponent == std::floor(exponent);
+    }
+    default: return false;
+    }
+}
+
+void collectSignedTerms(const std::shared_ptr<Expr> &e, int sign,
+                        std::vector<std::pair<std::shared_ptr<Expr>, int>> &out) {
+    if (!e)
+        return;
+    if (e->kind == NodeKind::Add) {
+        for (const auto &a : e->args)
+            collectSignedTerms(a, sign, out);
+        return;
+    }
+    if (e->kind == NodeKind::Sub && e->args.size() == 2) {
+        collectSignedTerms(e->args[0], sign, out);
+        collectSignedTerms(e->args[1], -sign, out);
+        return;
+    }
+    if (e->kind == NodeKind::Neg && e->args.size() == 1) {
+        collectSignedTerms(e->args[0], -sign, out);
+        return;
+    }
+    out.push_back({e, sign});
+}
+
+// Cancel identical total terms that appear on opposite sides, then build the
+// remaining signed sum (left - right).  Returns false when nothing cancels,
+// so ordinary relations keep the cheaper two-sided equality form.
+bool cancelEqualAdditiveTerms(const std::shared_ptr<Expr> &left,
+                              const std::shared_ptr<Expr> &right,
+                              std::shared_ptr<Expr> &reduced) {
+    std::vector<std::pair<std::shared_ptr<Expr>, int>> terms;
+    collectSignedTerms(left, 1, terms);
+    collectSignedTerms(right, -1, terms);
+    std::vector<char> dead(terms.size(), 0);
+    bool cancelled = false;
+    for (size_t i = 0; i < terms.size(); ++i) {
+        if (dead[i] || !terms[i].first)
+            continue;
+        for (size_t j = i + 1; j < terms.size(); ++j) {
+            if (dead[j] || !terms[j].first ||
+                terms[i].second == terms[j].second)
+                continue;
+            if (exprStructurallyEqual(*terms[i].first, *terms[j].first) &&
+                exprTotalOnReals(terms[i].first.get())) {
+                dead[i] = dead[j] = 1;
+                cancelled = true;
+                break;
+            }
+        }
+    }
+    if (!cancelled)
+        return false;
+    std::shared_ptr<Expr> sum;
+    for (size_t i = 0; i < terms.size(); ++i) {
+        if (dead[i] || !terms[i].first)
+            continue;
+        const bool plus = terms[i].second > 0;
+        if (!sum)
+            sum = plus ? terms[i].first
+                       : makeExpr(NodeKind::Neg, {terms[i].first});
+        else
+            sum = makeExpr(plus ? NodeKind::Add : NodeKind::Sub,
+                           {sum, terms[i].first});
+    }
+    reduced = sum ? sum : makeNumber(0.0);
+    return true;
+}
+
 // Rewrite an equality with a top-level denominator into F(x,y) = 0 while
 // retaining every original denominator as a domain constraint.  Clearing
 // lets the curve renderer work through a box that contains a pole, where the
@@ -1927,10 +2050,14 @@ Relation clearEqualityDenominators(const Relation &rel) {
     if (!left || !right)
         return rel;
     Relation out;
-    // Keep it as Eq(left, right): wrapping it as Eq(Sub(left,right), 0)
-    // adds an extra node to every point evaluation and every interval
-    // query for no benefit.
-    out.root = makeExpr(NodeKind::Eq, {left, right});
+    std::shared_ptr<Expr> reduced;
+    if (cancelEqualAdditiveTerms(left, right, reduced))
+        // Moving the equation to F=0 lets interval evaluation see the
+        // cancellation, e.g. y = y + x becomes -x = 0 instead of two
+        // overlapping intervals.
+        out.root = makeExpr(NodeKind::Eq, {reduced, makeNumber(0.0)});
+    else
+        out.root = makeExpr(NodeKind::Eq, {left, right});
     // Collect denominators from the original tree, before rational
     // multiplication introduces/duplicates factors.  A constant nonzero
     // denominator (the common case for 1) carries no useful constraint.

@@ -19,23 +19,34 @@ Dense equality curves no longer break into dashes or moire in the preview.
   a sample landing on the curve.
 - The progressive/export paths share the same denominator-clearing
   normalisation for equality curves, so the preview does not spend its budget
-  on the raw pole expression.  Original denominators are carried on the
-  `Relation` as nonzero domain predicates and checked before any traced
-  segment is stroked; identical rational factors are cancelled first (with
-  the domain retained), and factors common to both terms of a sum or
-  subtraction are pulled out before cancellation.  A cancelled factor such
-  as x/x, whether literal or hidden in `(x*y + x)/x`, therefore cannot add a
-  spurious line.  Edge crossings are bisected twelve times and domain
-  samples are checked on a 1/2048-pixel box, so a pole-adjacent crossing
-  that moved with the bisection error cannot slip past the nonzero proof
-  while genuinely near-pole branches survive.  Points thrown away by
-  cancellation remain excluded.
+  on the raw pole expression.  Every curve predicate and traced segment is
+  gated by the original denominator constraints carried on `Relation`;
+  clearing a denominator retains its nonzero predicate, so a cancelled factor
+  such as x/x can never add the x=0 line.  Identical rational factors, factors
+  common to both terms of a sum or subtraction, and positive integer powers
+  (for example the x hidden in `(x*y + x^2)/x`) are cancelled before tracing,
+  and identical total terms across the two sides of the cleared equality are
+  moved to F=0 so an identity like y = y + x becomes -x = 0.  The cleared
+  relation remains exactly equivalent to the original on that domain.
+- Cells whose corners agree are no longer skipped just because their
+  neighbours show no crossing.  A cell in an off-axis high-frequency family
+  can contain two whole branches with all four corners the same sign; the old
+  neighbour prefilter left blank diagonal swathes there while still reporting
+  complete.  Every cell now goes through the interval predicate, and an
+  undecided one is refined or reported uncertain.
+- A genuine branch close to a pole is not dropped merely because its pixel
+  cell straddles the pole.  The curve cell keeps its cell-wide domain proof
+  when that succeeds; otherwise points along the segment are checked in a box
+  padded by 1/2048 of the cell (matching the twelve-step bisection).  A
+  segment with one proven valid point survives, while a segment lying entirely
+  on the pole has no valid probe and is dropped.  This closes the
+  pole-adjacent gaps without reintroducing the spurious branch.
 
 ### Verification
 
 - Full CTest suite: 18/18 passed.
 - The reported `y=sin(x+y)/cos(x*y)` view at 1358x1100 resolves completely
-  in about 2.8 s at AA=1 (471282 true pixels, 0 uncertain) where the previous
+  at AA=1 (470412 true pixels, 0 uncertain; about 4.9 s) where the previous
   leaf sampling and AA=3 path left visible gaps.
 - `tools/check_soundness.py` now distinguishes continuous stroke coverage
   (equality curves) from quantised sub-sample coverage (filled predicates),
@@ -44,7 +55,9 @@ Dense equality curves no longer break into dashes or moire in the preview.
   nothing (no spurious x=0 branch, literal, hidden in a sum, or hidden in a
   power), and `y = (x^2*y + x^2)/x` keeps its real `y = x/(1-x)` branch
   while dropping the sign-changing spurious vertical branch even on an
-  unaligned pixel grid.
+  unaligned pixel grid.  An off-axis window of the dense family is checked
+  for skipped-cell gaps by the longest white run in every row and column
+  (old: 11 px at 400x322; new: 5 px).
 
 ## 1.0.4 — 2026-12-26
 

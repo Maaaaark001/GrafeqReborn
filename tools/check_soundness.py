@@ -77,6 +77,31 @@ def main():
         check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
               'dense implicit curve family resolves completely')
 
+        # 1b2. An off-axis window of the same dense family: the old
+        #      neighbour prefilter skipped whole cells whose four corner signs
+        #      agreed, leaving blank diagonal swathes even though the render
+        #      reported complete.  At 320x320 the correct spacing between
+        #      adjacent branches is at most 5 px; a skipped region shows up as
+        #      a much longer white run in a row or column.
+        r, data = render_aa('y=sin(x+y)/cos(x*y)',
+                            (26.721718, 33.275318, 27.554147, 32.797027),
+                            320, td)
+        white = [v >= 250 for v in data]
+        def longest_white_run(values):
+            longest = current = 0
+            for v in values:
+                current = current + 1 if v else 0
+                if current > longest:
+                    longest = current
+            return longest
+        gap = max(max(longest_white_run(white[r * 320:(r + 1) * 320])
+                          for r in range(320)),
+                  max(longest_white_run(white[c::320]) for c in range(320)))
+        check(r.returncode == 0 and len(data) == 320 * 320 and gap <= 6,
+              'off-axis dense family has no skipped-cell gaps')
+        check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
+              'off-axis dense family is resolved completely')
+
         # 1c. Clearing denominators is only valid on their nonzero domain.
         #     (x*y)/x cancels to y, so y = (x*y)/x + 1 is unsatisfiable; the
         #     unguarded cleared form would paint its spurious x=0 line.
