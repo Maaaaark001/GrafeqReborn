@@ -11,6 +11,10 @@ Dense equality curves no longer break into dashes or moire in the preview.
   instead of shifting `rmin`/`rmax` and the theta wedge.  A drag therefore
   translates the curve and grid without cutting an annular hole through the
   plot, rotating a partial sector, or clipping the outer rings.
+- The built-in *Polar sector* example no longer opens an artificial inner
+  radius: its half-plane wedge still clips `theta` to 0..180 degrees, but
+  `rmin` is 0 so the rose's petals reach the pole as drawn.  The old 0.5
+  inner radius was easy to mistake for a hole punched through the curve.
 
 ### Correctness
 

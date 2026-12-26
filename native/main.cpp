@@ -2887,7 +2887,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             g.doc.polarPanX = 0.0;
                             g.doc.polarPanY = 0.0;
                             if (std::string(ex.name) == "Polar sector") {
-                                g.doc.polarRMin = 0.5;
+                                // The rose reaches the pole; cutting r < 0.5
+                                // would punch a hole through the petals.  The
+                                // theta wedge still shows just the upper half.
+                                g.doc.polarRMin = 0.0;
                                 g.doc.polarRMax = 3.0;
                                 g.doc.polarThetaMin = 0.0;
                                 g.doc.polarThetaMax = 180.0;

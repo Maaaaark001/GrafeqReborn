@@ -71,6 +71,22 @@ def main() -> int:
         ("wrap: inner hole empty", not is_color(wrap, 51, 120, RED)),
     ]
 
+    # The Polar sector example is the half-plane wedge of the rose.  Its
+    # scope must start at the pole (rmin = 0): an inner radius cuts the petal
+    # tips off and looks like a hole in the drawing.  The half-plane bbox
+    # [-3,3]x[0,3] fills the 240x240 canvas at 40 px/unit, pole at (120,180).
+    half_rose = render("r = 2*sin(3*theta)", 0, 3, 0, 180, "#cc0000")
+    hole = render("r = 2*sin(3*theta)", 0.5, 3, 0, 180, "#cc0000")
+    def pole_ink(img):
+        return sum(is_color(img, x, y, RED)
+                   for y in range(168, 193)
+                   for x in range(108, 133)
+                   if (x - 120) ** 2 + (y - 180) ** 2 < 12 ** 2)
+    checks += [
+        ("half-rose reaches the pole", pole_ink(half_rose) > 0),
+        ("half-rose with rmin=0.5 leaves a hole", pole_ink(hole) == 0),
+    ]
+
     # Full-circle polar view gives a centred disc; no theta clipping, no hole.
     full = render("r<=4", 0, 4, 0, 360, "#008800")
     GREEN = (0, 136, 0)
