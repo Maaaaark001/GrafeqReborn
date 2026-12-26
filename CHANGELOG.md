@@ -25,7 +25,9 @@ Dense equality curves no longer break into dashes or moire in the preview.
   the domain retained), and factors common to both terms of a sum or
   subtraction are pulled out before cancellation.  A cancelled factor such
   as x/x, whether literal or hidden in `(x*y + x)/x`, therefore cannot add a
-  spurious line.  Points thrown away by cancellation remain excluded.
+  spurious line.  Domain samples are grown by a negligible box so a crossing
+  bisected a few ulps from a pole cannot slip past the nonzero proof.  Points
+  thrown away by cancellation remain excluded.
 
 ### Verification
 
@@ -36,8 +38,9 @@ Dense equality curves no longer break into dashes or moire in the preview.
 - `tools/check_soundness.py` now distinguishes continuous stroke coverage
   (equality curves) from quantised sub-sample coverage (filled predicates),
   checks the dense family resolves completely, and checks that both
-  `y = (x*y)/x + 1` and `y = (x*y + x)/x` paint nothing after cancellation
-  (no spurious x=0 branch, literal or hidden in a sum).
+  `y = (x*y)/x + 1`, `y = (x*y + x)/x` and `y = (x*y + x^2)/x` paint
+  nothing (no spurious x=0 branch, literal, hidden in a sum, or hidden in a
+  power).
 
 ## 1.0.4 — 2026-12-26
 

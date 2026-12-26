@@ -432,7 +432,15 @@ struct Renderer {
                 const double t = 0.25 * double(k);
                 const double x = ax + (bx - ax) * t;
                 const double y = ay + (by - ay) * t;
-                const Box q{x, x, y, y};
+                // A crossing bisected to 1e-16 next to a pole is not a
+                // different point from the pole: a zero-width sample would
+                // let an unaligned spurious x=0 branch pass the nonzero test
+                // by floating-point luck.  Grow the sample by a negligible
+                // box so points within rounding error of a zero denominator
+                // are rejected, not certified.
+                const double pad = 1e-12 * std::max({1.0, std::fabs(x),
+                                                     std::fabs(y)});
+                const Box q{x - pad, x + pad, y - pad, y + pad};
                 Tri at = evalBoolFast(*p, q);
                 if (at == Tri::Unknown)
                     at = evalBool(*p, q);

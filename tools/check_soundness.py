@@ -95,6 +95,16 @@ def main():
         check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
               'sum-hidden cancelled relation is still complete')
 
+        # A factor hidden inside a power is not symbolically cancelled.  The
+        # domain proof samples a tiny box, so a pole crossing computed a few
+        # ulps off x=0 still cannot pass as a valid branch.  For x!=0 this
+        # relation is y = y + x, hence unsatisfiable.
+        r, data = render_aa('y = (x*y + x^2)/x', (-1, 1, -1, 1), 80, td)
+        check(r.returncode == 0 and all(b == 0 for b in data),
+              'power-hidden denominator branch leaves no spurious ink')
+        check('complete=1' in r.stdout and 'uncertain=0' in r.stdout,
+              'power-hidden context is still complete')
+
         # 2. A relation false everywhere must paint nothing at all.
         r, data = render_aa('x^2+y^2 = -1', (-3, 3, -3, 3), 48, td)
         check(r.returncode == 0 and all(b == 0 for b in data),
