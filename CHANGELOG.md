@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.0.2 — 2026-12-26
+
+Fixes the Jupiter's Dawn (GrafEq `Mixed Solid and Linelike`) relation: real
+`gcd` over intervals, integer-valued order statistics, and the measure-zero
+rays; makes box classification 5x faster with a double-precision pre-pass;
+adds structured error reporting, JSON CLI output, PNG provenance and a
+scriptable release pipeline.
 
 ### Correctness
 
@@ -69,7 +75,7 @@
   `bytes`, `complete`, `timedOut`) and failures as
   `{"ok":false,"error":...}`, so callers stop scraping text.
 
-### Correctness
+### Tests
 
 - New `tests/test_fastdiff.cpp`: over about 84 000 random boxes spanning
   seven expression families the fast verdict is compared with the Arb

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(GrafeqReborn VERSION 1.0.1 LANGUAGES C CXX)
+project(GrafeqReborn VERSION 1.0.2 LANGUAGES C CXX)
 enable_language(RC)
 
 find_package(Git QUIET)
