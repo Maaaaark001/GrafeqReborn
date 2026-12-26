@@ -107,4 +107,16 @@ bool zoomPolarScope(GraphDoc &doc, double factor) {
     return true;
 }
 
+bool panPolarView(GraphDoc &doc, double dxFraction, double dyFraction) {
+    if (!std::isfinite(dxFraction) || !std::isfinite(dyFraction))
+        return false;
+    const double nx = std::clamp(doc.polarPanX - dxFraction, -100.0, 100.0);
+    const double ny = std::clamp(doc.polarPanY + dyFraction, -100.0, 100.0);
+    if (nx == doc.polarPanX && ny == doc.polarPanY)
+        return false;
+    doc.polarPanX = nx;
+    doc.polarPanY = ny;
+    return true;
+}
+
 } // namespace gu

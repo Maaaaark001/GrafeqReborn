@@ -4,6 +4,14 @@
 
 Dense equality curves no longer break into dashes or moire in the preview.
 
+### GUI
+
+- Polar mouse dragging is now a true pan of the finished projection.  It
+  changes a separate view offset (persisted as `polarPanX`/`polarPanY`)
+  instead of shifting `rmin`/`rmax` and the theta wedge.  A drag therefore
+  translates the curve and grid without cutting an annular hole through the
+  plot, rotating a partial sector, or clipping the outer rings.
+
 ### Correctness
 
 - `core/render.cpp`: a pixel leaf of an equality relation is no longer

@@ -78,6 +78,26 @@ int main() {
     check(!gu::polarAngleAllowed(d, 40.0),
           "wrapped wedge no longer covers 40 degrees");
 
+    // Dragging pans the finished projection without touching the scope.  A
+    // drag can never open an annulus hole or change the wedge angle.
+    d = baseDoc();
+    d.polarRMin = 1.0; d.polarRMax = 3.0;
+    d.polarThetaMin = 30.0; d.polarThetaMax = 120.0;
+    d.polarPanX = 0.25; d.polarPanY = -0.125;
+    check(gu::panPolarView(d, 0.1, -0.2), "polar pan accepted");
+    check(approx(d.polarPanX, 0.15) && approx(d.polarPanY, -0.325),
+          "pan moves the view right/down by the drag fraction");
+    check(approx(d.polarRMin, 1.0) && approx(d.polarRMax, 3.0) &&
+          approx(d.polarThetaMin, 30.0) && approx(d.polarThetaMax, 120.0),
+          "panning leaves r and theta scope unchanged");
+    const double panX = d.polarPanX, panY = d.polarPanY;
+    check(!gu::panPolarView(d, NAN, 0.0), "non-finite pan rejected");
+    check(approx(d.polarPanX, panX) && approx(d.polarPanY, panY),
+          "rejected pan leaves the document unchanged");
+    check(gu::zoomPolarScope(d, 0.5), "zoom after pan accepted");
+    check(approx(d.polarPanX, panX) && approx(d.polarPanY, panY),
+          "zooming keeps the pan offset");
+
     // A zoom that cannot produce a usable scope leaves the document alone.
     d = baseDoc();
     d.polarRMin = 1.0; d.polarRMax = 2.0;

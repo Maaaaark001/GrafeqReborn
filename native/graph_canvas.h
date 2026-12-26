@@ -27,7 +27,7 @@ private:
     bool dragPolar_ = false;
     POINT dragStart_{};
     double dragXmin_ = 0, dragXmax_ = 0, dragYmin_ = 0, dragYmax_ = 0;
-    double dragRMin_ = 0, dragRMax_ = 0, dragThetaMin_ = 0, dragThetaMax_ = 0;
+    int dragLastX_ = 0, dragLastY_ = 0;
 
     LRESULT handle(UINT, WPARAM, LPARAM);
     void paint();

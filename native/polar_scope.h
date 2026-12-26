@@ -24,4 +24,9 @@ bool polarPointAllowed(const GraphDoc &doc, double wx, double wy);
 // document unchanged and returns false.  factor < 1 zooms in.
 bool zoomPolarScope(GraphDoc &doc, double factor);
 
+// Translate the polar view by a fraction of its width and height.  Positive
+// dx moves the picture right and positive dy moves it down.  Panning changes
+// only the view; the configured r/theta scope is deliberately untouched.
+bool panPolarView(GraphDoc &doc, double dxFraction, double dyFraction);
+
 } // namespace gu

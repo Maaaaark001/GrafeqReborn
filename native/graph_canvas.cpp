@@ -95,6 +95,19 @@ PolarProjection computeProjection(const GraphDoc &doc, int width, int height) {
     p.xmax = cx + double(width) * 0.5 / scale;
     p.ymin = cy - double(height) * 0.5 / scale;
     p.ymax = cy + double(height) * 0.5 / scale;
+    // Dragging translates the finished projection.  The scope (rmin/rmax and
+    // theta) stays intact, so panning can never open a hole in the plot or
+    // rotate/clip a wedge that the user did not explicitly ask for.
+    const double panX = std::isfinite(doc.polarPanX)
+                           ? std::clamp(doc.polarPanX, -100.0, 100.0) : 0.0;
+    const double panY = std::isfinite(doc.polarPanY)
+                           ? std::clamp(doc.polarPanY, -100.0, 100.0) : 0.0;
+    const double spanX = p.xmax - p.xmin;
+    const double spanY = p.ymax - p.ymin;
+    p.xmin += panX * spanX;
+    p.xmax += panX * spanX;
+    p.ymin += panY * spanY;
+    p.ymax += panY * spanY;
     return p;
 }
 
@@ -668,18 +681,11 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (doc) {
             dragging_ = true;
             dragStart_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            dragLastX_ = dragStart_.x;
+            dragLastY_ = dragStart_.y;
             dragXmin_ = doc->xmin; dragXmax_ = doc->xmax;
             dragYmin_ = doc->ymin; dragYmax_ = doc->ymax;
             dragPolar_ = doc->polar;
-            if (doc->polar) {
-                const double rmax = polarRMax(*doc);
-                dragRMin_ = polarRMin(*doc, rmax);
-                dragRMax_ = rmax;
-                double start = 0.0, span = 360.0;
-                polarThetaScope(*doc, start, span);
-                dragThetaMin_ = start;
-                dragThetaMax_ = start + span;
-            }
             notifyViewChanged();
             SetCapture(hwnd);
         }
@@ -729,20 +735,16 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
             const double shiftX = -double(dx) * spanX / w;
             const double shiftY = double(dy) * spanY / h;
             if (dragPolar_) {
-                const double rspan = dragRMax_ - dragRMin_;
-                const double shiftR = double(dy) * rspan / double(h);
-                doc->polarRMin = std::max(0.0, dragRMin_ + shiftR);
-                doc->polarRMax = std::max(doc->polarRMin + 1e-8,
-                                          dragRMax_ + shiftR);
-                const double tspan = dragThetaMax_ - dragThetaMin_;
-                if (tspan < 360.0 - 1e-9) {
-                    const double shiftT = -double(dx) * tspan / double(w);
-                    doc->polarThetaMin = dragThetaMin_ + shiftT;
-                    doc->polarThetaMax = dragThetaMax_ + shiftT;
+                const int pdx = GET_X_LPARAM(lp) - dragLastX_;
+                const int pdy = GET_Y_LPARAM(lp) - dragLastY_;
+                dragLastX_ = GET_X_LPARAM(lp);
+                dragLastY_ = GET_Y_LPARAM(lp);
+                if (gu::panPolarView(*doc, double(pdx) / double(w),
+                                     double(pdy) / double(h))) {
+                    doc->modified = true;
+                    invalidate();
+                    notifyViewChanged();
                 }
-                doc->modified = true;
-                invalidate();
-                notifyViewChanged();
                 return 0;
             }
             doc->xmin = dragXmin_ + shiftX;

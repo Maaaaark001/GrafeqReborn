@@ -34,6 +34,10 @@ struct GraphDoc {
     double polarRMax = 0.0; // 0 or negative means automatic (half the view)
     double polarThetaMin = 0.0; // degrees, 0 = +x, counter-clockwise
     double polarThetaMax = 360.0;
+    // Translation of the polar projection, in fractions of the fitted
+    // viewport.  This pans the picture; it never changes the r/theta scope.
+    double polarPanX = 0.0;
+    double polarPanY = 0.0;
     bool axes = true;
     bool ticks = true;
     bool uncertain = true;

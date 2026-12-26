@@ -891,6 +891,8 @@ void resetView() {
         g.doc.polarRMax = 0.0; // auto: default 0..10 for the -10..10 view
         g.doc.polarThetaMin = 0.0;
         g.doc.polarThetaMax = 360.0;
+        g.doc.polarPanX = 0.0;
+        g.doc.polarPanY = 0.0;
     }
     g.doc.modified = true;
     g.canvas.invalidate();
@@ -1274,6 +1276,8 @@ bool saveJson(const std::string &path) {
         << "        \"polarRMax\": " << g.doc.polarRMax << ",\n"
         << "        \"polarThetaMin\": " << g.doc.polarThetaMin << ",\n"
         << "        \"polarThetaMax\": " << g.doc.polarThetaMax << ",\n"
+        << "        \"polarPanX\": " << g.doc.polarPanX << ",\n"
+        << "        \"polarPanY\": " << g.doc.polarPanY << ",\n"
         << "        \"axes\": " << (g.doc.axes ? "true" : "false") << ",\n"
         << "        \"ticks\": " << (g.doc.ticks ? "true" : "false") << ",\n"
         << "        \"uncertain\": " << (g.doc.uncertain ? "true" : "false") << ",\n"
@@ -1367,6 +1371,12 @@ bool loadJson(const std::string &path, std::string &error) {
         if (const mj::Value *v = disp->find("polarThetaMax");
             v && v->isNumber() && std::isfinite(v->number))
             doc.polarThetaMax = v->number;
+        if (const mj::Value *v = disp->find("polarPanX");
+            v && v->isNumber() && std::isfinite(v->number))
+            doc.polarPanX = std::clamp(v->number, -100.0, 100.0);
+        if (const mj::Value *v = disp->find("polarPanY");
+            v && v->isNumber() && std::isfinite(v->number))
+            doc.polarPanY = std::clamp(v->number, -100.0, 100.0);
         if (const mj::Value *v = disp->find("axes"); v && v->isBool()) doc.axes = v->boolean;
         if (const mj::Value *v = disp->find("ticks"); v && v->isBool()) doc.ticks = v->boolean;
         if (const mj::Value *v = disp->find("uncertain"); v && v->isBool()) doc.uncertain = v->boolean;
@@ -2874,6 +2884,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             g.doc.polarRMax = 0.0;
                             g.doc.polarThetaMin = 0.0;
                             g.doc.polarThetaMax = 360.0;
+                            g.doc.polarPanX = 0.0;
+                            g.doc.polarPanY = 0.0;
                             if (std::string(ex.name) == "Polar sector") {
                                 g.doc.polarRMin = 0.5;
                                 g.doc.polarRMax = 3.0;
