@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Correctness
+
+- `gcd(x, y)` now matches GrafEq on the measure-zero rays it defines.  For
+  real arguments the greatest common divisor is only above 1 on the
+  primitive rays `t*(m, n)`, `t > 1`, `gcd(m, n) = 1`; every other point has
+  `gcd < 1`, so an enclosure over a box that holds no primitive ray is
+  `[0, 1]` and `gcd(...) > 1` is false there.  `core/rays.cpp` decides that
+  question from an angular window over the primitive directions (plus an
+  origin check), and `core/eval.cpp` uses it to keep such boxes from
+  escalating.  A pixel leaf whose box a ray does pass through is now
+  marked as graph, which is what makes `gcd`'s integer-direction rays
+  appear at all (GrafEq manual §12.2, refinement rule 3).
+- Integer-valued order arguments (`min_floor`, `max_floor`, `min_ceil`,
+  `max_ceil`, `min_round`, ...) no longer collapse to `partial` just because
+  the enclosure spans several integers: the admissible orders are
+  enumerated and the result is the hull of the order statistics over them.
+  `max_floor(2+sinsqrt(x^2+y^2))(...)` over the default view previously
+  produced no graph at all.
+- `gcd(0, b) = |b|` is evaluated exactly instead of via the mixed
+  integer/non-integer path, and `gcd` of mixed arguments uses the bound of
+  the real side.
+- `tests/test_rays.cpp` (CTest `rays`) diffs the angular-window decision
+  against a brute-force scan of every primitive direction;
+  `tests/test_fastdiff.cpp` checks that the fast pre-pass agrees with Arb
+  on random boxes.
+- Jupiter's Dawn (`Example Graphs/Single Relation/Mixed Solid and Linelike`)
+  now renders the ray structure: against a 668x569 GrafEq reference the
+  pixel IoU of the black set goes from 0.60 to 0.81, and the remaining
+  difference is ray thickness (GrafEq paints the uncertain pixels around
+  each ray black too, ours stays at the one-pixel proof).
+
 ### Performance
 
 - Box classification and point signs now go through a double-precision

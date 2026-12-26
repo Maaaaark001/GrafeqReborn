@@ -1,4 +1,5 @@
 #include "gq.hpp"
+#include "rays.h"
 
 #include <flint/arf.h>
 #include <flint/fmpq.h>
@@ -127,6 +128,36 @@ Domain combineDomain(Domain a, Domain b) {
     return Domain::Full;
 }
 
+bool isIntegerValued(const Expr &e);
+
+// Integer orders in [1, n] that the enclosure of the order argument allows.
+// Returns false when the enclosure is too wide to enumerate.  lo > hi means
+// no admissible order exists, so the function is undefined in the box.
+bool admissibleOrders(const Eval &order, int n, int &lo, int &hi) {
+    double olo = 0.0, ohi = 0.0;
+    arbBounds(order.v, &olo, &ohi);
+    if (!std::isfinite(olo) || !std::isfinite(ohi))
+        return false;
+    const double l = std::max(1.0, olo);
+    const double h = std::min(double(n), ohi);
+    if (!(l <= h)) {
+        lo = 1;
+        hi = 0;
+        return true;
+    }
+    // arbBounds rounds outward, so the integer conversion can only gain a
+    // candidate; keep a step of slack on both sides rather than risk
+    // dropping an order the box really attains.  Extra candidates only
+    // widen the hull, which stays sound.
+    lo = std::max(1, int(std::ceil(l)) - 1);
+    hi = std::min(n, int(std::floor(h)) + 1);
+    if (lo > hi) {
+        lo = 1;
+        hi = 0;
+    }
+    return true;
+}
+
 Eval evalOrderStatistic(const Expr &e, const Box &box, bool largest) {
     if (e.args.size() < 2)
         return makePartial();
@@ -140,33 +171,30 @@ Eval evalOrderStatistic(const Expr &e, const Box &box, bool largest) {
         return makePartial();
     fmpz_t orderZ;
     fmpz_init(orderZ);
-    if (!arb_get_unique_fmpz(orderZ, order.v)) {
-        // min_x/max_x are defined only when x is an integer in 1..n.
-        arb_t lo, hi;
-        arb_init(lo);
-        arb_init(hi);
-        arb_set_si(lo, 1);
-        arb_set_si(hi, n);
-        double orderLo = 0.0, orderHi = 0.0;
-        arbBounds(order.v, &orderLo, &orderHi);
-        bool outside = arb_lt(order.v, lo) || arb_gt(order.v, hi);
-        if (!outside && std::isfinite(orderLo) && std::isfinite(orderHi) &&
-            std::floor(orderLo) == std::floor(orderHi) &&
-            orderLo != std::floor(orderLo)) {
-            // The whole order interval is strictly between two integers:
-            // the function is undefined everywhere in this box.
-            outside = true;
-        }
-        arb_clear(lo);
-        arb_clear(hi);
-        fmpz_clear(orderZ);
-        return outside ? makeEmpty() : makePartial();
-    }
-    const slong orderInt = fmpz_get_si(orderZ);
+    const bool pinned = arb_get_unique_fmpz(orderZ, order.v) != 0;
+    const slong orderInt = pinned ? fmpz_get_si(orderZ) : 0;
     fmpz_clear(orderZ);
-    if (orderInt < 1 || orderInt > n)
+    int orderLo = 0, orderHi = 0;
+    if (pinned) {
+        orderLo = orderHi = int(orderInt);
+    } else if (isIntegerValued(*e.args[0])) {
+        // A guard such as max_floor(2+sinsqrt(x^2+y^2)) passes floor(2+sin r),
+        // which is 1, 2 or 3 depending on where the box lies in the radial
+        // band.  Refusing to decide whenever the enclosure holds more than
+        // one integer erased Jupiter's Dawn, whose guard is ambiguous over
+        // most of the view, so take the hull over every admissible order
+        // instead.
+        if (!admissibleOrders(order, n, orderLo, orderHi))
+            return makePartial();
+    } else {
+        return makePartial();
+    }
+    if (orderLo > orderHi)
+        return makeEmpty();   // undefined everywhere in the box
+    if (orderLo < 1 || orderHi > n)
         return makeEmpty();
-    const int idx = largest ? (n + 1 - int(orderInt)) : int(orderInt);
+    const int idxLo = largest ? (n + 1 - orderHi) : orderLo;
+    const int idxHi = largest ? (n + 1 - orderLo) : orderHi;
 
     std::vector<double> lowers, uppers;
     lowers.reserve(std::size_t(n));
@@ -186,8 +214,12 @@ Eval evalOrderStatistic(const Expr &e, const Box &box, bool largest) {
     }
     std::sort(lowers.begin(), lowers.end());
     std::sort(uppers.begin(), uppers.end());
+    // The k-th order statistic is monotone in every argument, so the k-th
+    // smallest of the lower bounds and the k-th smallest of the upper bounds
+    // enclose it.  With several admissible orders the hull over them is
+    // still an enclosure of every value the box can take.
     Eval out;
-    setInterval(out, lowers[std::size_t(idx - 1)], uppers[std::size_t(idx - 1)]);
+    setInterval(out, lowers[std::size_t(idxLo - 1)], uppers[std::size_t(idxHi - 1)]);
     out.dom = combineDomain(dom, out.dom);
     return out;
 }
@@ -223,7 +255,14 @@ bool isIntegerValued(const Expr &e) {
     case NodeKind::Sign:
         return true;
     case NodeKind::Neg:
-        return e.args.size() == 1 && e.args[0] && isIntegerValued(*e.args[0]);
+    case NodeKind::Abs:
+    case NodeKind::Gcd:
+    case NodeKind::Lcm:
+    case NodeKind::Mod:
+    case NodeKind::Min:
+    case NodeKind::Max:
+    case NodeKind::MinN:
+    case NodeKind::MaxN:
     case NodeKind::Add:
     case NodeKind::Sub:
     case NodeKind::Mul: {
@@ -1427,6 +1466,21 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
             }
             fmpz_clear(i0);
             fmpz_clear(i1);
+            // gcd(x,y) > 1 only on the rays t*(m,n) with coprime integers
+            // m, n and t > 1, so a box that no primitive ray meets has
+            // gcd in [0, 1].  Deciding that is what makes the gcd() rays of
+            // Jupiter's Dawn visible: without it every box of the annulus
+            // keeps the wide [0, max|arg|] fallback below and the relation
+            // stays unknown across the whole picture.
+            if (rays::boxExcludesGcdRays(box)) {
+                Eval out;
+                arb_t top;
+                arb_init(top);
+                arb_set_d(top, 1.0);
+                arb_union(out.v, out.v, top, gEvalPrec);
+                arb_clear(top);
+                return out;
+            }
             // Both arguments are genuinely real: for nonzero rational a,b,
             // gcd(a,b) <= min(|a|,|b|).  If either interval can be zero,
             // gcd(0,b)=|b|, so use the larger absolute bound.  Returning the

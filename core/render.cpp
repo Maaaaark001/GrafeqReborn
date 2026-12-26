@@ -1,4 +1,5 @@
 #include "gq.hpp"
+#include "rays.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,19 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// The ray witness below only makes sense for relations that call gcd(): a
+// non-integral gcd is a domain error, so there is nothing to witness.
+bool exprUsesGcd(const Expr *e) {
+    if (!e)
+        return false;
+    if (e->kind == NodeKind::Gcd)
+        return true;
+    for (const std::shared_ptr<Expr> &a : e->args)
+        if (exprUsesGcd(a.get()))
+            return true;
+    return false;
+}
+
 #if defined(__x86_64__) || defined(__i386__)
 // Cycle counter for the optional GQ_EVAL_STATS breakdown.  It is only read
 // when the statistics are switched on, so a normal render pays nothing.
@@ -38,6 +52,7 @@ struct Renderer {
     bool curveUncertain = false;
     bool leafRefine = true;
     bool keepState = false;
+    bool usesGcd = false;
     // The progressive frontier is classified by several threads at once, so
     // the counters and flags below are atomic.
     std::atomic<int> maxDepthSeen{0};
@@ -81,6 +96,7 @@ struct Renderer {
         startDepth = depth0;
         maxDepth = o.max_depth > 0 ? o.max_depth : 16;
         curveUncertain = o.curve_pixels_uncertain;
+        usesGcd = exprUsesGcd(rel.root.get());
         if (const char *env = std::getenv("GQ_COMPAT_COLORS"))
             if (*env && std::string(env) != "0")
                 curveUncertain = true;
@@ -446,6 +462,59 @@ struct Renderer {
             s = 2;
     }
 
+    // GrafEq rule 3 (manual section 12.2): a region within a single pixel
+    // that can be shown to contain a POINT of the graph is part of the
+    // graph.  gcd() is the one function here whose solutions can be
+    // measure-zero inside a box: the rays t*(m,n) with t > 1 and coprime
+    // m, n.  A point sample only finds such a ray when it happens to land
+    // on it, so every box a ray crosses is checked explicitly.  The
+    // parameter is chosen dyadic, which makes t*m and t*n exact doubles
+    // and gcd(t*m, t*n) exactly t, so the point sample proves the ray
+    // point instead of returning Unknown.
+    bool rayWitness(const Box &b, double &wx, double &wy) {
+        if (!usesGcd)
+            return false;
+        // Every ray point t*(m,n) with t >= 1 has distance >= 1 from the
+        // origin, so a box closer than that holds no ray point at all.
+        const double reach = std::max(
+            {std::hypot(b.x0, b.y0), std::hypot(b.x0, b.y1),
+             std::hypot(b.x1, b.y0), std::hypot(b.x1, b.y1)});
+        if (reach < 1.0)
+            return false;
+        thread_local std::vector<rays::Ray> dirs;
+        dirs.clear();
+        rays::raysThrough(b, dirs);
+        for (const rays::Ray &d : dirs) {
+            double t0 = 0.0, t1 = 0.0;
+            if (!rays::rayInterval(b, d.m, d.n, t0, t1))
+                continue;
+            const double lo = std::max(t0, 1.0);
+            if (!(t1 > lo))
+                continue;
+            double t = 0.0;
+            for (int j = 0; j <= 16; ++j) {
+                const double step = std::ldexp(1.0, -j);
+                const double k = std::ceil((lo + step) / step);
+                t = k * step;
+                if (t < t1)
+                    break;
+                t = 0.0;
+            }
+            if (t == 0.0)
+                continue;
+            const double x = t * double(d.m);
+            const double y = t * double(d.n);
+            if (!(b.x0 <= x && x <= b.x1 && b.y0 <= y && y <= b.y1))
+                continue;
+            if (samplePoint(x, y) == Tri::True) {
+                wx = x;
+                wy = y;
+                return true;
+            }
+        }
+        return false;
+    }
+
     // sampleLeaf reports whether a point in the box satisfies the relation.
     // `wx`/`wy` receive that point when the verdict came from a point
     // sample (finite coordinates); the IVT branch proves existence without
@@ -537,6 +606,13 @@ struct Renderer {
                             markPixelAt(wx, wy, found);
                         else
                             markCenterPixel(ib, found);
+                    } else if (rayWitness(ib, wx, wy)) {
+                        unsigned char &s =
+                            state[size_t(y) * size_t(w) + size_t(x)];
+                        if (found == 1)
+                            s = 1;
+                        else if (s != 1)
+                            s = 2;
                     } else if (undecided) {
                         unsigned char &s =
                             state[size_t(y) * size_t(w) + size_t(x)];
@@ -558,6 +634,10 @@ struct Renderer {
                 // inside this one pixel.
                 markCenterPixel(b, found);
             }
+            return;
+        }
+        if (rayWitness(b, wx, wy)) {
+            markPixelAt(wx, wy, found);
             return;
         }
         if (undecided) {

@@ -80,8 +80,11 @@ export/print dialog, but the reports are still sentences, not a diagnostic
 record), and the **P3** product items
 (per-relation styling, animation).  The numeric
 gaps (gamma/root edge cases beyond the four fixed here, precision escalation
-for ill-conditioned boxes, exact gcd for real intervals) remain as described
-below.
+for ill-conditioned boxes) remain as described below.  `gcd` over real
+intervals is now sound and sharp on the primitive rays (`core/rays.cpp`);
+the rays are painted one pixel wide because that is all that can be proven,
+so GrafEq's fatter ray strokes are a display difference (it paints the
+unproven pixels around each ray black), not a correctness one.
 
 ---
 

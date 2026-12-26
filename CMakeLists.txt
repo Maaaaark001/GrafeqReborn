@@ -116,6 +116,7 @@ set(GQ_CORE_SOURCES
   core/parser.cpp
   core/eval.cpp
   core/eval_fast.cpp
+  core/rays.cpp
   core/render.cpp
   core/gq_c.cpp
   core/png_writer.cpp
@@ -326,6 +327,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_fastdiff PRIVATE gqcore)
   gq_embed_runtime(test_fastdiff)
   add_test(NAME fastdiff COMMAND $<TARGET_FILE:test_fastdiff>)
+
+  add_executable(test_rays tests/test_rays.cpp)
+  target_compile_options(test_rays PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(test_rays PRIVATE gqcore)
+  gq_embed_runtime(test_rays)
+  add_test(NAME rays COMMAND $<TARGET_FILE:test_rays>)
 
   set(GQ_CLI_TESTS
     check_syntax
