@@ -22,6 +22,22 @@ struct Case {
     int width, height;
 };
 
+struct FrameState {
+    int frames = 0;
+    long long lastUncertain = -1;
+    bool monotonic = true;
+};
+
+bool collectFrames(const RenderResult &res, void *user)
+{
+    FrameState *s = static_cast<FrameState *>(user);
+    ++s->frames;
+    if (s->lastUncertain >= 0 && res.pixels_uncertain > s->lastUncertain)
+        s->monotonic = false;
+    s->lastUncertain = res.pixels_uncertain;
+    return true;
+}
+
 // The first case is GrafEq's `Mixed Solid and Linelike` example: its gcd()
 // rays are one pixel wide, so a one-pixel offset is a visibly missing ray.
 const Case kCases[] = {
@@ -84,6 +100,38 @@ int main() {
             std::printf("FAIL %s: progressive and complete disagree on %lld pixels\n",
                         c.relation, diff);
             ++bad;
+        }
+    }
+    // The geometric curve renderer is the one path that used to freeze with no
+    // intermediate frames.  A high-frequency curve must report several
+    // passes and its unresolved-pixel count must never grow.
+    {
+        Relation rel;
+        ParseError err;
+        if (!parseRelation("y = sin(10/x)", rel, err, BindingMode::Normal)) {
+            std::printf("FAIL parse high-frequency curve: %s\n", err.message.c_str());
+            return 1;
+        }
+        RenderOptions opt;
+        opt.xmin = -1.2957799;
+        opt.xmax = 1.3256601;
+        opt.ymin = -1.0551075;
+        opt.ymax = 1.0420445;
+        opt.width = 320;
+        opt.height = 260;
+        opt.timeout_ms = -1;
+        opt.antialias = 1;
+        opt.keep_state = true;
+        FrameState frames;
+        RenderResult prog;
+        if (!renderRelationProgressive(rel, opt, 99.9, collectFrames, &frames, prog) ||
+            frames.frames < 2 || !frames.monotonic) {
+            std::printf("FAIL high-frequency curve: frames=%d monotonic=%d\n",
+                        frames.frames, int(frames.monotonic));
+            ++bad;
+        } else {
+            std::printf("ok  high-frequency curve emitted %d progressive frames\n",
+                        frames.frames);
         }
     }
     if (bad)

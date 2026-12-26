@@ -4,6 +4,11 @@
 
 Dense equality curves no longer break into dashes or moire in the preview.
 
+### Performance
+
+- `core/render.cpp`: progressive geometric equality curves now render in refinement stages (depths 0, 2, 4, 5, 6 and 8) and publish each finished stage.  Large frames are split into overlapping strips and traced in parallel, so every stage can use all cores while the visible strip pixels are copied back once.  The reported `y = sin(10/x)` view at 1378x1110 now produces its first frame in about 0.75 s and shows 97.0 %, 99.64 %, 99.98 % and 99.99 % resolved stages in order; previously the curve path ran the depth-8 renderer to completion without posting a single intermediate frame.
+- The complete/exporter path is unchanged and still uses depth 8.  With the Complete preset the staged progressive renderer's final frame is pixel-identical to the complete renderer.
+
 ### GUI
 
 - The sidebar view box now becomes a polar range display while Polar View is
@@ -78,6 +83,9 @@ Dense equality curves no longer break into dashes or moire in the preview.
   unaligned pixel grid.  An off-axis window of the dense family is checked
   for skipped-cell gaps by the longest white run in every row and column
   (old: 11 px at 400x322; new: 5 px).
+- `test_progressive` now also checks that the high-frequency curve
+  `y = sin(10/x)` emits several progressive frames and that its
+  unresolved-pixel count never increases.
 
 ## 1.0.4 — 2026-12-26
 

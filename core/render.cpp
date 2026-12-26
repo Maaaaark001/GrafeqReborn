@@ -63,6 +63,9 @@ struct Renderer {
     // stroke.  `coverage` holds the per-pixel stroke coverage (0..1); `state`
     // records whether the pixel was touched (true) or left unresolved.
     bool curveMode = false;
+    // Refinement limit for the geometric curve tracer.  The complete renderer
+    // uses the full depth; progressive stages raise it as the preview settles.
+    int curveRefineDepth = 8;
     std::vector<float> coverage;
     std::atomic<unsigned long long> evalCount{0};
     std::atomic<bool> timedOut{false};
@@ -735,7 +738,7 @@ struct Renderer {
         // lazy: only cells that stay undecided split, so ordinary regions pay
         // nothing.  The dense test view resolves fully at this depth in a few
         // seconds instead of the 20+ seconds the old AA=3 supersampling took.
-        const int kRefine = 8;
+        const int kRefine = curveRefineDepth;
         for (int row = 0; row < h; ++row) {
             const double y1 = ymax - double(row) * dy;
             const double y0 = (row + 1 == h) ? ymin : ymax - double(row + 1) * dy;
@@ -763,6 +766,180 @@ struct Renderer {
                 traceCurveCell(Box{x0, x1, y0, y1}, kRefine, raw);
             }
         }
+    }
+
+    // Render one refinement stage of the geometric curve.  Large images are
+    // split into overlapping vertical strips: each strip is an independent
+    // Renderer, so the curve segment work runs on all cores while the visible
+    // pixels of each strip are copied back once.  The overlap guarantees that
+    // a segment traced just outside a strip still strokes its border pixels.
+    void renderCurveStage(int kRefine) {
+        state.assign(size_t(w) * size_t(h), 0);
+        coverage.assign(size_t(w) * size_t(h), 0.0f);
+        if (!isEqualityCurveRelation())
+            return;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const bool useThreads = hw >= 2 &&
+                                size_t(w) * size_t(h) >= 120u * 120u &&
+                                !std::getenv("GQ_SINGLE_THREAD");
+        int nthreads = useThreads ? int(std::min<unsigned>(hw, 8)) : 1;
+        if (nthreads > 1 && w < nthreads * 16)
+            nthreads = std::max(1, w / 16);
+        if (nthreads <= 1) {
+            curveRefineDepth = kRefine;
+            renderCurveImage();
+            curveRefineDepth = 8;
+            return;
+        }
+        struct Strip {
+            int x0 = 0, x1 = 0;
+            bool timedOut = false, wasCancelled = false;
+            long long evalCount = 0;
+            std::vector<unsigned char> state;
+            std::vector<float> coverage;
+        };
+        const double stroke = std::max(0.25, opt.curve_stroke_width);
+        const double radius = 0.5 * stroke;
+        // A segment inside one extra cell can still stroke a border pixel.
+        const int margin = std::max(1, int(std::ceil(radius + 0.5)) + 1);
+        std::vector<Strip> strips(static_cast<size_t>(nthreads));
+        std::vector<std::future<void>> jobs;
+        jobs.reserve(size_t(nthreads));
+        for (int t = 0; t < nthreads; ++t) {
+            const int s = w * t / nthreads;
+            const int e = w * (t + 1) / nthreads;
+            strips[size_t(t)].x0 = s;
+            strips[size_t(t)].x1 = e;
+            jobs.push_back(std::async(
+                std::launch::async,
+                [this, t, s, e, margin, kRefine, &strips]() {
+                    Strip &out = strips[size_t(t)];
+                    const int left = std::min(margin, s);
+                    const int right = std::min(margin, w - e);
+                    RenderOptions sub = opt;
+                    sub.xmin = xmin + double(s - left) * dx;
+                    sub.xmax = xmin + double(e + right) * dx;
+                    sub.width = (e - s) + left + right;
+                    sub.preview_antialias = false;
+                    sub.keep_state = false;
+                    if (noDeadline) {
+                        sub.deadline = Clock::time_point{};
+                        sub.timeout_ms = -1;
+                    } else {
+                        sub.deadline = deadline;
+                    }
+                    Renderer strip(rel, sub);
+                    strip.curveRefineDepth = kRefine;
+                    strip.renderCurveImage();
+                    out.timedOut = strip.timedOut.load();
+                    out.wasCancelled = strip.wasCancelled.load();
+                    out.evalCount = strip.evalCount.load();
+                    const int groupWidth = e - s;
+                    out.state.resize(size_t(groupWidth) * size_t(h));
+                    out.coverage.resize(size_t(groupWidth) * size_t(h));
+                    for (int y = 0; y < h; ++y) {
+                        const size_t src = size_t(y) * size_t(sub.width) +
+                                           size_t(left);
+                        const size_t dst = size_t(y) * size_t(groupWidth);
+                        std::memcpy(out.state.data() + dst,
+                                    strip.state.data() + src,
+                                    size_t(groupWidth));
+                        std::memcpy(out.coverage.data() + dst,
+                                    strip.coverage.data() + src,
+                                    size_t(groupWidth) * sizeof(float));
+                    }
+                }));
+        }
+        for (auto &job : jobs)
+            job.get();
+        for (const Strip &s : strips) {
+            if (s.timedOut) timedOut = true;
+            if (s.wasCancelled) wasCancelled = true;
+            evalCount += static_cast<unsigned long long>(s.evalCount);
+            const int groupWidth = s.x1 - s.x0;
+            for (int y = 0; y < h; ++y) {
+                const size_t dst = size_t(y) * size_t(w) + size_t(s.x0);
+                const size_t src = size_t(y) * size_t(groupWidth);
+                std::memcpy(state.data() + dst, s.state.data() + src,
+                            size_t(groupWidth));
+                std::memcpy(coverage.data() + dst, s.coverage.data() + src,
+                            size_t(groupWidth) * sizeof(float));
+            }
+        }
+    }
+
+    // Progressive curve rendering.  The old path drew the complete image in
+    // one call and posted nothing until it was finished, so a high-frequency
+    // relation looked frozen for minutes.  Each stage now finishes at a
+    // higher refinement depth and posts a real frame, so the picture visibly
+    // sharpens and the GUI stays responsive.  The chosen depth is bounded by
+    // quality: Normal stops after a usable proof pass, High keeps refining
+    // further, and Complete is the only tier that always runs to depth 8.
+    bool runCurveProgressive(RenderResult &res, double targetPercent,
+                             RenderProgressFn progress, void *user) {
+        const double target =
+            targetPercent > 0.0 ? std::min(100.0, targetPercent) : 100.0;
+        int maxK = 8, minK = 8;
+        if (target < 100.0 - 1e-12) {
+            if (target >= 99.999 - 1e-12) {
+                maxK = 5;
+                minK = 4;
+            } else if (target >= 99.9 - 1e-12) {
+                maxK = 4;
+                minK = 2;
+            } else {
+                maxK = 2;
+                minK = 0;
+            }
+        }
+        static const int kStages[] = {0, 2, 4, 5, 6, 8};
+        bool emitted = false;
+        bool targetReached = false;
+        for (int stage : kStages) {
+            if (stage > maxK)
+                continue;
+            if (timedOut || wasCancelled)
+                break;
+            renderCurveStage(stage);
+            populateResult(res, timedOut.load(), false);
+            const int total = w * h;
+            const double coverage =
+                total > 0 ? 100.0 * double(total - res.pixels_uncertain) /
+                                    double(total)
+                          : 100.0;
+            const bool enough =
+                stage >= minK && (res.pixels_uncertain == 0 || coverage >= target);
+            if (progress && !progress(res, user)) {
+                wasCancelled = true;
+                break;
+            }
+            emitted = true;
+            if (enough) {
+                if (res.pixels_uncertain > 0)
+                    targetReached = true;
+                break;
+            }
+            if (timedOut || wasCancelled)
+                break;
+        }
+        if (!emitted) {
+            // Cancellation before the first stage still needs a frame and an
+            // honest verdict.
+            populateResult(res, timedOut.load(), false);
+            if (progress)
+                progress(res, user);
+        }
+        if (timedOut)
+            res.stop_reason = StopReason::Timeout;
+        else if (wasCancelled)
+            res.stop_reason = StopReason::Cancelled;
+        else if (res.pixels_uncertain == 0)
+            res.stop_reason = StopReason::FrontierExhausted;
+        else if (targetReached)
+            res.stop_reason = StopReason::TargetReached;
+        else
+            res.stop_reason = StopReason::LeafLimit;
+        return true;
     }
 
     // Sample the relation at a single point. Used for the "there exists a
@@ -1522,25 +1699,8 @@ struct Renderer {
 
     bool runProgressive(RenderResult &res, double targetPercent,
                         RenderProgressFn progress, void *user) {
-        if (curveMode) {
-            // The geometric stroke renderer is already antialiased at output
-            // resolution.  Emit its final state as the progressive result;
-            // the GUI keeps the previous frame visible while this runs.
-            (void)targetPercent;
-            renderCurveImage();
-            populateResult(res, timedOut, false);
-            if (timedOut)
-                res.stop_reason = StopReason::Timeout;
-            else if (wasCancelled)
-                res.stop_reason = StopReason::Cancelled;
-            else if (res.pixels_uncertain > 0)
-                res.stop_reason = StopReason::LeafLimit;
-            else
-                res.stop_reason = StopReason::FrontierExhausted;
-            if (progress)
-                progress(res, user);
-            return true;
-        }
+        if (curveMode)
+            return runCurveProgressive(res, targetPercent, progress, user);
         resolvedTrue.clear();
         resolvedUncertain.clear();
         resolvedTruePixels.clear();
