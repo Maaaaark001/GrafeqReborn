@@ -61,7 +61,7 @@ typedef int (*GqProgressCallback)(const unsigned char *rgba,
 typedef int (*GqCancelCallback)(void *user);
 
 /* Parse a relation. Returns 1 on success, 0 on failure.  The type string is
-   "implicit", "explicit_x", or "explicit_y". */
+   "implicit", "explicit_x", "explicit_y", or "parametric". */
 int gq_parse(const char *relation,
              char *errbuf, int errbuf_size,
              char *typebuf, int typebuf_size);

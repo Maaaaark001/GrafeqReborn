@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.6 — 2026-12-27
+
+### Added
+
+- Explicit planar parametric curves: a relation such as
+  `x = sin(3t) && y = sin(4t)` is now swept over one common period and drawn
+  as a geometric curve.  Previously the unbound parameter made every pixel
+  interval-uncertain and exhausted the pixel budget.  Relations without a
+  derivable common period keep the conservative two-variable semantics.
+
+### Fixed
+
+- Documents written by early builds with `"format": "grafeq-reborn"` open
+  again and are upgraded to `"gqjson"` version 1 on the next save.  The
+  hardened loader had started rejecting that legacy spelling.
+
 ## 1.0.5 — 2026-12-27
 
 Dense equality curves no longer break into dashes or moire in the preview.

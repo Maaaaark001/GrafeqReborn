@@ -84,6 +84,21 @@ struct Relation {
     std::vector<std::shared_ptr<Expr>> domainPredicates;
 };
 
+// An explicit planar parametric curve: x = f(t) and y = g(t), written as a
+// conjunction.  The free parameter is the single unbound name (`t` by
+// convention); the extracted expressions use X as the placeholder for that
+// parameter (so evaluating them on the box [t0,t1] gives its range).
+// `period` is 0 for constant motion and otherwise a common period found
+// from the trigonometric structure.  Extraction fails (returns false) when
+// the relation is not of this form, or when a needed period cannot be
+// established; such relations keep the ordinary two-variable semantics.
+struct ParametricCurve {
+    std::shared_ptr<Expr> x;
+    std::shared_ptr<Expr> y;
+    double period = 0.0;
+};
+bool extractParametricCurve(const Relation &rel, ParametricCurve &out);
+
 struct ParseError {
     int pos = 0;
     std::string message;

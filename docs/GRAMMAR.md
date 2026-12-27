@@ -80,6 +80,25 @@ that imported formula text never becomes invalid.
 12. **`mod(a,b)` is the non-negative remainder** computed with `|b|`, so
     `mod(5,-3)=2`.
 
+## Explicit parametric curves
+
+A relation that is exactly a conjunction of two explicit equations with one
+free parameter is drawn as a planar parametric curve:
+
+```
+x = sin(3t) && y = sin(4t)
+```
+
+The parameter is the single unbound name (`t` by convention); each equation
+must have `x` or `y` alone on one side and only that parameter on the other.
+The renderer derives a common period from the expressions and sweeps that
+period once, so the whole closed curve is covered without guessing points.
+This is an existential projection over the parameter, not a three-dimensional
+slice.  Extra inequalities or other constraints do not qualify; a parameter
+expression for which no common period can be derived (for example `x = t &&
+y = t^2`) keeps the ordinary two-variable semantics and remains conservatively
+uncertain rather than being drawn with an invented parameter range.
+
 ## Exactness notes
 
 - Structurally identical operands short-circuit comparisons, so `x^2 = x^2`

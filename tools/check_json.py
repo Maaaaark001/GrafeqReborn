@@ -134,6 +134,21 @@ def main():
         check(p.returncode != 0 and 'Not a GrafEq Reborn document' in p.stderr,
               'a foreign format field is refused')
 
+        # Early builds wrote `format: "grafeq-reborn"`; those documents
+        # must keep opening and are upgraded by the next save.
+        legacy = write(td, 'legacy.gqjson', doc(format='grafeq-reborn'))
+        legacyOut = td / 'legacy-out.gqjson'
+        p = run([str(legacy), '--save-json', str(legacyOut)], timeout=60)
+        legacySaved = json.loads(legacyOut.read_text(encoding='utf-8')) \
+            if legacyOut.exists() else {}
+        legacyOriginal = json.loads(legacy.read_text(encoding='utf-8'))
+        check(p.returncode == 0 and view_of(legacyOut) is not None and
+              legacySaved.get('format') == 'gqjson' and
+              legacySaved.get('version') == 1 and
+              [r.get('expression') for r in legacySaved.get('relations', [])] ==
+              [r.get('expression') for r in legacyOriginal['relations']],
+              'a legacy grafeq-reborn document loads and saves as gqjson v1')
+
         # Older files without a version field still load: the field has been
         # written since the first release, and a hand-written document that
         # omits it means version 1.

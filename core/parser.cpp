@@ -2555,9 +2555,321 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err,
     return true;
 }
 
+namespace {
+
+// ---- Explicit planar parametric curves ---------------------------------
+// A free parameter is an unbound name (`t`).  Two-variable relation
+// semantics treat it as an unknown, which is right for an arbitrary free
+// variable but makes the explicit system x=f(t), y=g(t) entirely undecidable.
+// Recognise that exact shape and render its projection instead.
+
+bool exprUsesVar(const Expr &e, Var v) {
+    if (e.kind == NodeKind::Var && e.var == v)
+        return true;
+    for (const auto &a : e.args)
+        if (a && exprUsesVar(*a, v))
+            return true;
+    return false;
+}
+
+void collectParamNames(const Expr &e, std::set<std::string> &names) {
+    if (e.kind == NodeKind::Param)
+        names.insert(e.paramName);
+    for (const auto &a : e.args)
+        if (a)
+            collectParamNames(*a, names);
+}
+
+// The right-hand side of x = f(t) or y = g(t) may contain the recognised
+// parameter and constants/functions, but no x/y/r/theta and no other free
+// parameter.
+bool rhsUsesOnlyParam(const Expr &e, const std::string &param) {
+    if (e.kind == NodeKind::Var)
+        return false;
+    if (e.kind == NodeKind::Param && e.paramName != param)
+        return false;
+    for (const auto &a : e.args)
+        if (a && !rhsUsesOnlyParam(*a, param))
+            return false;
+    return true;
+}
+
+std::shared_ptr<Expr> replaceParam(const std::shared_ptr<Expr> &e,
+                                   const std::string &param) {
+    if (!e)
+        return nullptr;
+    if (e->kind == NodeKind::Param && e->paramName == param) {
+        auto v = makeNode(NodeKind::Var);
+        v->var = Var::X;
+        return v;
+    }
+    auto copy = std::make_shared<Expr>(*e);
+    copy->shareId = -1;
+    copy->args.clear();
+    for (const auto &a : e->args)
+        copy->args.push_back(replaceParam(a, param));
+    return copy;
+}
+
+void splitConjuncts(const std::shared_ptr<Expr> &e,
+                    std::vector<std::shared_ptr<Expr>> &out) {
+    if (!e)
+        return;
+    if (e->kind == NodeKind::And) {
+        for (const auto &a : e->args)
+            splitConjuncts(a, out);
+        return;
+    }
+    out.push_back(e);
+}
+
+// Evaluate an x-independent expression to a double.  Used only to recover
+// the constant term of a candidate affine phase; non-finite or undefined
+// expressions reject the affine test.
+bool constantValue(const Expr &e, double &value) {
+    Box box{0.0, 0.0, 0.0, 0.0};
+    Eval v = evalArith(e, box);
+    if (v.dom == Domain::Empty || !arb_is_finite(v.v))
+        return false;
+    value = arbMidDouble(v.v);
+    return std::isfinite(value);
+}
+
+// Decide whether `e` is affine in the placeholder variable X: e = a*X + b.
+// This is what lets sin(3t+1) expose its exact fundamental period.
+bool affineInParam(const Expr &e, double &a, double &b) {
+    if (!exprUsesVar(e, Var::X)) {
+        a = 0.0;
+        return constantValue(e, b);
+    }
+    switch (e.kind) {
+    case NodeKind::Var:
+        if (e.args.empty() && e.var == Var::X) {
+            a = 1.0; b = 0.0;
+            return true;
+        }
+        return false;
+    case NodeKind::Neg:
+        if (e.args.size() != 1 || !affineInParam(*e.args[0], a, b))
+            return false;
+        a = -a; b = -b;
+        return true;
+    case NodeKind::Add:
+    case NodeKind::Sub: {
+        if (e.args.empty())
+            return false;
+        a = 0.0; b = 0.0;
+        for (std::size_t i = 0; i < e.args.size(); ++i) {
+            double ai = 0.0, bi = 0.0;
+            if (!affineInParam(*e.args[i], ai, bi))
+                return false;
+            const double sign = (e.kind == NodeKind::Sub && i > 0) ? -1.0 : 1.0;
+            a += sign * ai;
+            b += sign * bi;
+        }
+        return true;
+    }
+    case NodeKind::Mul: {
+        double ra = 0.0, rb = 1.0;
+        for (const auto &arg : e.args) {
+            double ai = 0.0, bi = 0.0;
+            if (!affineInParam(*arg, ai, bi))
+                return false;
+            if (ra != 0.0 && ai != 0.0)
+                return false;
+            const double na = ra * bi + ai * rb;
+            rb *= bi;
+            ra = na;
+        }
+        a = ra; b = rb;
+        return true;
+    }
+    case NodeKind::Div: {
+        if (e.args.size() != 2)
+            return false;
+        double a1 = 0.0, b1 = 0.0, a2 = 0.0, b2 = 0.0;
+        if (!affineInParam(*e.args[0], a1, b1) ||
+            !affineInParam(*e.args[1], a2, b2))
+            return false;
+        if (a2 != 0.0 || b2 == 0.0)
+            return false;
+        a = a1 / b2; b = b1 / b2;
+        return true;
+    }
+    case NodeKind::Pow: {
+        if (e.args.size() != 2)
+            return false;
+        double ba = 0.0, bb = 0.0;
+        if (!affineInParam(*e.args[0], ba, bb) ||
+            exprUsesVar(*e.args[1], Var::X))
+            return false;
+        double exponent = 0.0;
+        if (!constantValue(*e.args[1], exponent))
+            return false;
+        const double rounded = std::round(exponent);
+        if (std::fabs(rounded - exponent) > 1e-12)
+            return ba == 0.0; // a constant base meets the affine test
+        if (rounded == 0.0) { a = 0.0; b = 1.0; return true; }
+        if (rounded == 1.0) { a = ba; b = bb; return true; }
+        if (ba != 0.0)
+            return false;
+        a = 0.0;
+        return constantValue(e, b);
+    }
+    default:
+        return false;
+    }
+}
+
+
+// Smallest common period of two candidate periods, or <= 0 when no common
+// period exists within the search bound.  Period 0 means constant.
+double lcmPeriod(double p, double q) {
+    if (p <= 0.0)
+        return q;
+    if (q <= 0.0)
+        return p;
+    for (int m = 1; m <= 512; ++m) {
+        const double candidate = p * double(m);
+        const double n = std::round(candidate / q);
+        if (n >= 1.0 && std::fabs(candidate - q * n) <= 1e-9 * std::fabs(candidate))
+            return candidate;
+    }
+    return -1.0;
+}
+
+// Return a true common period of `e` in the placeholder variable X.  A false
+// result means no period could be established; it must not be read as
+// "aperiodic with certainty".  Using a safe over-estimate (for example the
+// full 2*pi for tan) is always sound.
+bool periodOf(const Expr &e, double &period) {
+    if (!exprUsesVar(e, Var::X)) {
+        period = 0.0;
+        return true;
+    }
+    auto trigPeriod = [&]() -> bool {
+        double a = 0.0, b = 0.0;
+        if (!affineInParam(*e.args[0], a, b)) {
+            return periodOf(*e.args[0], period);
+        }
+        if (std::fabs(a) <= 1e-15) {
+            period = 0.0;
+            return true;
+        }
+        period = 2.0 * kPi / std::fabs(a);
+        return true;
+    };
+    switch (e.kind) {
+    case NodeKind::Sin: case NodeKind::Cos:
+    case NodeKind::Tan: case NodeKind::Cot:
+    case NodeKind::Sec: case NodeKind::Csc:
+    case NodeKind::SinQ: case NodeKind::CosQ:
+    case NodeKind::SinD: case NodeKind::CosD:
+        if (e.args.size() == 1)
+            return trigPeriod();
+        break;
+    default:
+        break;
+    }
+    double common = 0.0;
+    for (const auto &a : e.args) {
+        double p = 0.0;
+        if (!a || !periodOf(*a, p))
+            return false;
+        common = lcmPeriod(common, p);
+        // A constant subtree contributes period 0.  lcmPeriod(0, q) is the
+        // other argument, and two constants leave 0 (still valid: no time
+        // dependence at all).  Only a negative result means the periods do
+        // not share a common multiple within the search bound.
+        if (common < 0.0)
+            return false;
+    }
+    if (e.args.empty())
+        return false;
+    period = common;
+    return true;
+}
+
+} // namespace
+
+bool extractParametricCurve(const Relation &rel, ParametricCurve &out) {
+    out = ParametricCurve{};
+    const bool dbg = []() {
+        const char *v = std::getenv("GQ_DEBUG_PARAM");
+        return v && *v && std::string(v) != "0";
+    }();
+    if (!rel.root) {
+        if (dbg) std::fprintf(stderr, "param: no root\n");
+        return false;
+    }
+    std::set<std::string> params;
+    collectParamNames(*rel.root, params);
+    if (params.size() != 1) {
+        if (dbg) std::fprintf(stderr, "param: %zu free parameters\n", params.size());
+        return false;
+    }
+    const std::string &param = *params.begin();
+
+    std::vector<std::shared_ptr<Expr>> parts;
+    splitConjuncts(rel.root, parts);
+    if (parts.empty())
+        return false;
+    std::shared_ptr<Expr> xrhs, yrhs;
+    bool haveX = false, haveY = false;
+    for (const auto &part : parts) {
+        if (!part || part->kind != NodeKind::Eq || part->args.size() != 2)
+            return false;
+        bool matched = false;
+        for (int side = 0; side < 2 && !matched; ++side) {
+            const auto &coord = part->args[std::size_t(side)];
+            const auto &rhs = part->args[std::size_t(1 - side)];
+            if (!coord || !rhs || coord->kind != NodeKind::Var ||
+                !rhsUsesOnlyParam(*rhs, param))
+                continue;
+            if (coord->var == Var::X && !haveX) {
+                xrhs = rhs; haveX = true; matched = true;
+            } else if (coord->var == Var::Y && !haveY) {
+                yrhs = rhs; haveY = true; matched = true;
+            }
+        }
+        if (!matched) {
+            if (dbg) std::fprintf(stderr, "param: part kind %d did not isolate x or y\n",
+                                 int(part ? part->kind : NodeKind::Number));
+            return false;
+        }
+    }
+    if (!haveX || !haveY) {
+        if (dbg) std::fprintf(stderr, "param: haveX=%d haveY=%d\n", int(haveX), int(haveY));
+        return false;
+    }
+
+    std::shared_ptr<Expr> xs = replaceParam(xrhs, param);
+    std::shared_ptr<Expr> ys = replaceParam(yrhs, param);
+    if (!xs || !ys)
+        return false;
+    double px = 0.0, py = 0.0;
+    if (!periodOf(*xs, px) || !periodOf(*ys, py)) {
+        if (dbg) std::fprintf(stderr, "param: no period: x=%d y=%d\n",
+                              int(periodOf(*xs, px)), int(periodOf(*ys, py)));
+        return false;
+    }
+    double period = lcmPeriod(px, py);
+    if (period < 0.0) {
+        if (dbg) std::fprintf(stderr, "param: no common period %g/%g\n", px, py);
+        return false;
+    }
+    out.x = xs;
+    out.y = ys;
+    out.period = period;
+    return true;
+}
+
 std::string relationTypeName(const Relation &r) {
     if (!r.root)
         return "implicit";
+    ParametricCurve parametric;
+    if (extractParametricCurve(r, parametric))
+        return "parametric";
     if (r.root->kind == NodeKind::Eq && r.root->args.size() == 2) {
         auto isVar = [](const std::shared_ptr<Expr> &e, Var v) {
             return e && e->kind == NodeKind::Var && e->var == v;

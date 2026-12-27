@@ -36,6 +36,11 @@ arithmetic proof that the box it covers belongs to the solution set.
 - **Polar view.**  A real `r`/`theta` scope with inner/outer radius, partial
   sectors, wrap-around, its own zoom and pan, and auto-detection for `r=…`
   relations.
+- **Parametric curves.**  A conjunction that isolates both coordinates in a
+   single free parameter, such as `x = sin(3t) && y = sin(4t)`, is drawn as a
+   parametric curve by sweeping one common period derived from the
+   expression.  If no common period can be derived the relation falls back to
+   the ordinary conservative two-variable semantics.
 - **Classic graph files.**  `.gqs` / `.gqf` files open directly
   (File > Open) and can be re-exported (File > Export GrafEq); the reader and
   writer live in `native/gqs_import.cpp` and `native/gqs_export.cpp`.
@@ -336,6 +341,9 @@ the DLL build.
   「未判定」而不是猜；可以把这些像素描出来，让猜测无处藏身。
 - **极坐标视图。** 真正的 `r`/`theta` 坐标系：内外半径、局部扇区、跨零回绕、
   独立的缩放与平移，`r=…` 形式的关系会自动切过去。
+- **参数曲线。** 用单个自由参数分别写出 `x` 与 `y` 的合取关系，例如
+   `x = sin(3t) && y = sin(4t)`，会按表达式导出的公共周期扫出一个周期并绘制；
+   无法导出公共周期时，退回保守的普通二元关系语义。
 - **经典图文件。** `.gqs` / `.gqf` 可以直接打开（File > Open），也可以重新导出
   （File > Export GrafEq）；读写器在 `native/gqs_import.cpp` 与
   `native/gqs_export.cpp`。

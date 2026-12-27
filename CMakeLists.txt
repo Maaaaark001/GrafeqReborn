@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(GrafeqReborn VERSION 1.0.5 LANGUAGES C CXX)
+project(GrafeqReborn VERSION 1.0.6 LANGUAGES C CXX)
 enable_language(RC)
 
 find_package(Git QUIET)
@@ -352,6 +352,7 @@ if(BUILD_TESTING)
     check_rational_gcd
     check_soundness
     check_png_meta
+    check_parametric
   )
   foreach(t IN LISTS GQ_CLI_TESTS)
     add_test(NAME ${t}

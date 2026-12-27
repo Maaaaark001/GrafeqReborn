@@ -33,6 +33,31 @@ bool exprUsesGcd(const Expr *e) {
     return false;
 }
 
+// Conservative outward conversion of an Arb ball to double endpoints.  Used
+// only to decide whether a parameter range can meet the viewport and to mark
+// an uncertain pixel box; all membership decisions themselves remain in Arb.
+double arbLowDouble(const arb_t v) {
+    arf_t lo, hi;
+    arf_init(lo);
+    arf_init(hi);
+    arb_get_interval_arf(lo, hi, v, 64);
+    const double out = arf_get_d(lo, ARF_RND_DOWN);
+    arf_clear(lo);
+    arf_clear(hi);
+    return out;
+}
+
+double arbHighDouble(const arb_t v) {
+    arf_t lo, hi;
+    arf_init(lo);
+    arf_init(hi);
+    arb_get_interval_arf(lo, hi, v, 64);
+    const double out = arf_get_d(hi, ARF_RND_UP);
+    arf_clear(lo);
+    arf_clear(hi);
+    return out;
+}
+
 #if defined(__x86_64__) || defined(__i386__)
 // Cycle counter for the optional GQ_EVAL_STATS breakdown.  It is only read
 // when the statistics are switched on, so a normal render pays nothing.
@@ -2234,6 +2259,365 @@ Relation clearEqualityDenominators(const Relation &rel) {
     return out;
 }
 
+struct ParametricRenderer {
+    using Clock = std::chrono::steady_clock;
+    const ParametricCurve &curve;
+    const RenderOptions &opt;
+    int w = 0, h = 0, maxDepth = 16;
+    double xmin = 0, xmax = 0, ymin = 0, ymax = 0, dx = 1, dy = 1;
+    bool curveUncertain = false;
+    bool timedOut = false, wasCancelled = false, noDeadline = false;
+    bool sawDepthCap = false;
+    bool traversedAll = false;
+    Clock::time_point start{}, deadline{};
+    long long evalCount = 0;
+    int maxDepthSeen = 0;
+    std::vector<unsigned char> state;
+    std::vector<float> coverage;
+
+    struct RangeInfo {
+        double xlo = 0, xhi = 0, ylo = 0, yhi = 0;
+        bool full = false;
+        bool finite = false;
+    };
+
+    ParametricRenderer(const ParametricCurve &c, const RenderOptions &o)
+        : curve(c), opt(o) {
+        w = o.width;
+        h = o.height;
+        xmin = o.xmin; xmax = o.xmax;
+        ymin = o.ymin; ymax = o.ymax;
+        dx = (xmax - xmin) / w;
+        dy = (ymax - ymin) / h;
+        maxDepth = o.max_depth > 0 ? o.max_depth : 16;
+        curveUncertain = o.curve_pixels_uncertain;
+        if (const char *env = std::getenv("GQ_COMPAT_COLORS"))
+            if (*env && std::string(env) != "0")
+                curveUncertain = true;
+        state.assign(size_t(w) * size_t(h), 0);
+        coverage.assign(size_t(w) * size_t(h), 0.0f);
+        start = Clock::now();
+        if (o.deadline.time_since_epoch().count() != 0) {
+            noDeadline = false;
+            deadline = o.deadline;
+        } else if (o.timeout_ms < 0) {
+            noDeadline = true;
+            deadline = start;
+        } else {
+            const int ms = o.timeout_ms > 0 ? o.timeout_ms : 4000;
+            deadline = start + std::chrono::milliseconds(ms);
+        }
+    }
+
+    bool aborted() const { return timedOut || wasCancelled; }
+
+    void evalCheck() {
+        ++evalCount;
+        if ((evalCount & 0x3Fu) != 0)
+            return;
+        if (opt.cancelled && opt.cancelled())
+            wasCancelled = true;
+        if (!noDeadline && Clock::now() >= deadline)
+            timedOut = true;
+    }
+
+    static Box paramBox(double a, double b) {
+        Box box;
+        box.x0 = a; box.x1 = b;
+        box.y0 = a; box.y1 = b;
+        return box;
+    }
+
+    bool rangeAt(double t0, double t1, RangeInfo &r) {
+        const Box box = paramBox(t0, t1);
+        Eval ex = evalArith(*curve.x, box);
+        evalCheck();
+        if (aborted())
+            return false;
+        Eval ey = evalArith(*curve.y, box);
+        evalCheck();
+        if (aborted())
+            return false;
+        r.full = ex.dom == Domain::Full && ey.dom == Domain::Full;
+        const bool xf = arb_is_finite(ex.v);
+        const bool yf = arb_is_finite(ey.v);
+        const double inf = std::numeric_limits<double>::infinity();
+        r.finite = xf && yf;
+        r.xlo = xf ? arbLowDouble(ex.v) : -inf;
+        r.xhi = xf ? arbHighDouble(ex.v) : inf;
+        r.ylo = yf ? arbLowDouble(ey.v) : -inf;
+        r.yhi = yf ? arbHighDouble(ey.v) : inf;
+        return true;
+    }
+
+    bool evalPoint(double t, double &x, double &y) {
+        const Box box = paramBox(t, t);
+        Eval ex = evalArith(*curve.x, box);
+        evalCheck();
+        if (aborted())
+            return false;
+        Eval ey = evalArith(*curve.y, box);
+        evalCheck();
+        if (aborted())
+            return false;
+        if (ex.dom != Domain::Full || ey.dom != Domain::Full ||
+            !arb_is_finite(ex.v) || !arb_is_finite(ey.v))
+            return false;
+        x = arbMidDouble(ex.v);
+        y = arbMidDouble(ey.v);
+        return std::isfinite(x) && std::isfinite(y);
+    }
+
+    static int lowerIndex(double q, int n) {
+        if (!(q > 0.0))
+            return 0;
+        if (q >= double(n))
+            return n;
+        return int(std::floor(q));
+    }
+
+    static int upperIndex(double q, int n) {
+        if (!(q > 0.0))
+            return 0;
+        if (q >= double(n))
+            return n;
+        return int(std::ceil(q));
+    }
+
+    bool outsideView(double lo, double hi, double vmin, double vmax) const {
+        if (std::isfinite(hi) && hi < vmin)
+            return true;
+        if (std::isfinite(lo) && lo > vmax)
+            return true;
+        return false;
+    }
+
+    void markUncertainRange(const RangeInfo &r) {
+        if (std::isnan(r.xlo) || std::isnan(r.xhi) ||
+            std::isnan(r.ylo) || std::isnan(r.yhi))
+            return;
+        const int c0 = lowerIndex((r.xlo - xmin) / dx, w);
+        const int c1 = upperIndex((r.xhi - xmin) / dx, w);
+        const int r0 = lowerIndex((ymax - r.yhi) / dy, h);
+        const int r1 = upperIndex((ymax - r.ylo) / dy, h);
+        if (c0 >= c1 || r0 >= r1)
+            return;
+        for (int row = r0; row < r1; ++row) {
+            for (int col = c0; col < c1; ++col) {
+                const size_t p = size_t(row) * size_t(w) + size_t(col);
+                state[p] = 2;
+                coverage[p] = 0.0f;
+            }
+        }
+    }
+
+    static double distPointSegment(double px, double py,
+                                   double u0, double v0,
+                                   double u1, double v1) {
+        const double sx = u1 - u0;
+        const double sy = v1 - v0;
+        const double len2 = sx * sx + sy * sy;
+        double t = 0.0;
+        if (len2 > 0.0)
+            t = std::clamp(((px - u0) * sx + (py - v0) * sy) / len2,
+                           0.0, 1.0);
+        return std::hypot(px - (u0 + t * sx), py - (v0 + t * sy));
+    }
+
+    void addCurveSegment(double ax, double ay, double bx, double by) {
+        const double u0 = (ax - xmin) / dx;
+        const double v0 = (ymax - ay) / dy;
+        const double u1 = (bx - xmin) / dx;
+        const double v1 = (ymax - by) / dy;
+        const double sw = std::max(0.25, opt.curve_stroke_width);
+        const double radius = 0.5 * sw;
+        const double reach = radius + 0.5;
+        const int c0 = std::max(0, int(std::floor(std::min(u0, u1) - reach)));
+        const int c1 = std::min(w, int(std::ceil(std::max(u0, u1) + reach)) + 1);
+        const int r0 = std::max(0, int(std::floor(std::min(v0, v1) - reach)));
+        const int r1 = std::min(h, int(std::ceil(std::max(v0, v1) + reach)) + 1);
+        const double sx = u1 - u0;
+        const double sy = v1 - v0;
+        const double len2 = sx * sx + sy * sy;
+        const unsigned char found = curveUncertain ? 2 : 1;
+        for (int row = r0; row < r1; ++row) {
+            const double py = double(row) + 0.5;
+            for (int col = c0; col < c1; ++col) {
+                const double px = double(col) + 0.5;
+                double t = 0.0;
+                if (len2 > 0.0)
+                    t = std::clamp(((px - u0) * sx + (py - v0) * sy) / len2,
+                                   0.0, 1.0);
+                const double d = std::hypot(px - (u0 + t * sx),
+                                            py - (v0 + t * sy));
+                const double cov = std::clamp(radius + 0.5 - d, 0.0, 1.0);
+                if (cov <= 0.0)
+                    continue;
+                const size_t p = size_t(row) * size_t(w) + size_t(col);
+                if (cov > coverage[p])
+                    coverage[p] = float(cov);
+                state[p] = found;
+            }
+        }
+    }
+
+    bool tryTrace(double t0, double t1, const RangeInfo &r, int depthLeft) {
+        if (!r.full || !r.finite)
+            return false;
+        const Box tb = paramBox(t0, t1);
+        if (!exprContinuousOnBox(*curve.x, tb) ||
+            !exprContinuousOnBox(*curve.y, tb))
+            return false;
+        double ax = 0, ay = 0, bx = 0, by = 0;
+        if (!evalPoint(t0, ax, ay) || !evalPoint(t1, bx, by))
+            return false;
+        const double u0 = (ax - xmin) / dx;
+        const double v0 = (ymax - ay) / dy;
+        const double u1 = (bx - xmin) / dx;
+        const double v1 = (ymax - by) / dy;
+        // The range box is a convex enclosure of the subarc.  Distance to a
+        // segment is convex, so checking its four corners bounds every point
+        // of the subarc.  A quarter-pixel tolerance keeps each piecewise
+        // chord within a quarter of a pixel of the true curve.
+        const double cornersX[4] = {r.xlo, r.xhi, r.xlo, r.xhi};
+        const double cornersY[4] = {r.ylo, r.ylo, r.yhi, r.yhi};
+        for (int i = 0; i < 4; ++i) {
+            const double cx = cornersX[i];
+            const double cy = cornersY[i];
+            if (!std::isfinite(cx) || !std::isfinite(cy))
+                return false;
+            const double u = (cx - xmin) / dx;
+            const double v = (ymax - cy) / dy;
+            if (distPointSegment(u, v, u0, v0, u1, v1) > 0.25)
+                return false;
+        }
+        if (outsideView(r.xlo, r.xhi, xmin, xmax) ||
+            outsideView(r.ylo, r.yhi, ymin, ymax))
+            return true;
+        addCurveSegment(ax, ay, bx, by);
+        const int used = maxDepth - depthLeft;
+        if (used > maxDepthSeen)
+            maxDepthSeen = used;
+        return true;
+    }
+
+    void process(double t0, double t1, int depthLeft) {
+        if (aborted())
+            return;
+        RangeInfo r;
+        if (!rangeAt(t0, t1, r))
+            return;
+        if (outsideView(r.xlo, r.xhi, xmin, xmax) ||
+            outsideView(r.ylo, r.yhi, ymin, ymax))
+            return;
+        if (tryTrace(t0, t1, r, depthLeft))
+            return;
+        if (depthLeft <= 0) {
+            markUncertainRange(r);
+            sawDepthCap = true;
+            maxDepthSeen = maxDepth;
+            return;
+        }
+        const double mid = 0.5 * (t0 + t1);
+        if (!(t0 < mid && mid < t1)) {
+            markUncertainRange(r);
+            sawDepthCap = true;
+            maxDepthSeen = maxDepth;
+            return;
+        }
+        process(t0, mid, depthLeft - 1);
+        if (!aborted())
+            process(mid, t1, depthLeft - 1);
+    }
+
+    RenderResult snapshot(bool intermediate) {
+        RenderResult res;
+        res.width = w;
+        res.height = h;
+        res.rgba.assign(size_t(w) * size_t(h) * 4, 0);
+        res.type = "parametric";
+        res.timed_out = timedOut;
+        res.max_depth_reached = maxDepthSeen;
+        res.eval_count = evalCount;
+        res.time_ms = std::chrono::duration<double, std::milli>(
+            Clock::now() - start).count();
+        if (opt.keep_state)
+            res.state.resize(size_t(w) * size_t(h));
+        // Before the parameter sweep finishes, pixels the curve has not reached
+        // are still undecided, not false.  Only the finished sweep may clear
+        // the rest of the image.  An aborted sweep likewise cannot claim that
+        // the missing parameter range contains no curve.
+        for (int row = 0; row < h; ++row) {
+            for (int col = 0; col < w; ++col) {
+                const size_t p = size_t(row) * size_t(w) + size_t(col);
+                unsigned char s = state[p];
+                if (s == 0 && (intermediate || aborted() || !traversedAll))
+                    s = 2;
+                if (curveUncertain && s == 1)
+                    s = 2;
+                const double cov = coverage[p];
+                unsigned char alpha = 0;
+                if (s == 1) {
+                    ++res.pixels_true;
+                    alpha = static_cast<unsigned char>(
+                        std::clamp(cov, 0.0, 1.0) * 255.0 + 0.5);
+                } else if (s == 2) {
+                    ++res.pixels_uncertain;
+                    const double a = cov > 0.0 ? 0.35 * cov : 0.35;
+                    alpha = static_cast<unsigned char>(a * 255.0 + 0.5);
+                }
+                res.rgba[p * 4 + 0] = alpha;
+                res.rgba[p * 4 + 1] = alpha;
+                res.rgba[p * 4 + 2] = alpha;
+                res.rgba[p * 4 + 3] = alpha;
+                if (opt.keep_state)
+                    res.state[p] = s;
+            }
+        }
+        // Empty pixels are decided false once the sweep has finished; only
+        // an incomplete sweep (or an exhausted budget) leaves them uncertain.
+        res.pixels_complete = w * h - res.pixels_uncertain;
+        const bool done = !intermediate && !aborted() && traversedAll;
+        res.complete = done && res.pixels_uncertain == 0 && !sawDepthCap;
+        if (wasCancelled)
+            res.stop_reason = StopReason::Cancelled;
+        else if (timedOut)
+            res.stop_reason = StopReason::Timeout;
+        else if (!done)
+            res.stop_reason = StopReason::Unknown;
+        else if (sawDepthCap)
+            res.stop_reason = StopReason::DepthCap;
+        else
+            res.stop_reason = StopReason::FrontierExhausted;
+        return res;
+    }
+
+    void run(RenderResult &out, RenderProgressFn progress, void *user) {
+        const double period = curve.period;
+        const int chunks = period > 0.0 ? 16 : 1;
+        for (int i = 0; i < chunks; ++i) {
+            const double a = period > 0.0 ? period * double(i) / chunks : 0.0;
+            const double b = period > 0.0 ? period * double(i + 1) / chunks : 1.0;
+            process(a, b, maxDepth);
+            if (aborted())
+                break;
+            if (progress && i + 1 < chunks) {
+                RenderResult snap = snapshot(true);
+                progress(snap, user);
+            }
+        }
+        traversedAll = !aborted();
+        out = snapshot(false);
+        // The GUI keeps the last callback frame as its canvas image and uses
+        // the return value only for the status bar.  Publish the finished
+        // sweep as a real frame too; otherwise the visible image stays at the
+        // 15/16 intermediate, where the unreached background is still
+        // uncertain, even though the final statistics claim completion.
+        if (progress)
+            progress(out, user);
+    }
+};
+
 // Single-pass render.  Validation, threading and antialiasing belong to
 // renderRelation; this only fills `out` for the options it is handed.
 bool renderCore(const Relation &relIn, const RenderOptions &opts, RenderResult &out) {
@@ -2256,6 +2640,15 @@ bool renderCore(const Relation &relIn, const RenderOptions &opts, RenderResult &
     out = RenderResult{};
     if (!rel.root)
         return false;
+    // x=f(t) && y=g(t) is a parametric curve.  Recognise this exact
+    // conjunction before the 2-D quadtree sees an unbound parameter, which it
+    // can only classify as uncertain.
+    ParametricCurve parametric;
+    if (extractParametricCurve(rel, parametric)) {
+        ParametricRenderer renderer(parametric, opts);
+        renderer.run(out, nullptr, nullptr);
+        return true;
+    }
     // Large one-shot renders (export / gqcli render) are split into
     // pixel-aligned tiles, each the quadtree node at depth `splitDepth`, so a
     // tile classifies exactly like the single-thread quadtree would.  The
@@ -2546,6 +2939,12 @@ bool renderRelationProgressive(const Relation &rel, const RenderOptions &opts,
     if (clearDenoms) {
         normalized = clearEqualityDenominators(rel);
         use = &normalized;
+    }
+    ParametricCurve parametric;
+    if (extractParametricCurve(*use, parametric)) {
+        ParametricRenderer renderer(parametric, opts);
+        renderer.run(out, progress, user);
+        return true;
     }
     Renderer renderer(*use, opts);
     return renderer.runProgressive(out, target_percent, progress, user);

@@ -1381,8 +1381,11 @@ bool loadJson(const std::string &path, std::string &error) {
         return false;
     // Gate on the schema before reading a single field.  A file written by a
     // newer build (or by another tool) must not be reinterpreted silently.
+    // Early builds wrote `format: "grafeq-reborn"`; accept that spelling so
+    // existing documents keep opening, and let the next save rewrite it.
     if (const mj::Value *fmt = root.find("format");
-        fmt && fmt->isString() && fmt->string != "gqjson") {
+        fmt && fmt->isString() && fmt->string != "gqjson" &&
+        fmt->string != "grafeq-reborn") {
         error = "Not a GrafEq Reborn document (format \"" + fmt->string + "\")";
         return false;
     }
