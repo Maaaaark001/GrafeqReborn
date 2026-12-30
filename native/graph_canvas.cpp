@@ -437,23 +437,75 @@ void destroyDib(Dib &d) {
 // Without it the alpha is the renderer's verdict (255 proven, 105 undecided)
 // and the preview keeps its hide-the-undecided behaviour.
 void compositeLayers(Dib &d, const GraphDoc &doc, const std::vector<Layer> &layers,
-                     bool coverageAlpha = false) {
+                     bool coverageAlpha = false, bool transparent = false) {
     auto *bits = static_cast<unsigned char *>(d.bits);
     const bool clipPolar = doc.polar;
     const PolarProjection proj = computeProjection(doc, d.width, d.height);
     struct VisLayer {
         const Layer *layer;
         unsigned char r, g, b;
+        // Styled alpha mask (P3-2): empty when the layer uses the classic
+        // 1 px solid full-opacity look, otherwise width/dash/opacity applied.
+        std::vector<unsigned char> styled;
     };
     std::vector<VisLayer> visible;
     visible.reserve(layers.size());
     for (const Layer &layer : layers) {
         if (!layer.visible || layer.width != d.width || layer.height != d.height)
             continue;
-        visible.push_back({&layer,
-                           static_cast<unsigned char>(GetRValue(layer.color)),
-                           static_cast<unsigned char>(GetGValue(layer.color)),
-                           static_cast<unsigned char>(GetBValue(layer.color))});
+        VisLayer vl{&layer,
+                    static_cast<unsigned char>(GetRValue(layer.color)),
+                    static_cast<unsigned char>(GetGValue(layer.color)),
+                    static_cast<unsigned char>(GetBValue(layer.color)),
+                    {}};
+        const int lineWidth = std::clamp(layer.lineWidth, 1, 8);
+        const int opacity = std::clamp(layer.opacity, 0, 100);
+        if (lineWidth > 1 || layer.dashed || opacity < 100) {
+            const int w = d.width, h = d.height;
+            std::vector<unsigned char> mask(std::size_t(w) * std::size_t(h), 0);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const std::size_t i = std::size_t(y) * std::size_t(w) + std::size_t(x);
+                    unsigned char a = layer.rgba[i * 4 + 3];
+                    if (a == 0)
+                        continue;
+                    if (layer.dashed && ((x + y) % 10) >= 6)
+                        continue;
+                    mask[i] = a;
+                }
+            }
+            if (lineWidth > 1) {
+                // Dilate the mask so a wider stroke stays a stroke: a painted
+                // pixel spreads to its neighbours within the radius.
+                const int radius = lineWidth / 2;
+                std::vector<unsigned char> wide(mask.size(), 0);
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const std::size_t i = std::size_t(y) * std::size_t(w) + std::size_t(x);
+                        if (mask[i] == 0)
+                            continue;
+                        const int y0 = std::max(0, y - radius);
+                        const int y1 = std::min(h - 1, y + radius);
+                        const int x0 = std::max(0, x - radius);
+                        const int x1 = std::min(w - 1, x + radius);
+                        for (int yy = y0; yy <= y1; ++yy)
+                            for (int xx = x0; xx <= x1; ++xx) {
+                                const std::size_t j = std::size_t(yy) * std::size_t(w) + std::size_t(xx);
+                                if (wide[j] < mask[i])
+                                    wide[j] = mask[i];
+                            }
+                    }
+                }
+                mask.swap(wide);
+            }
+            if (opacity < 100) {
+                for (unsigned char &a : mask)
+                    a = static_cast<unsigned char>(
+                        (unsigned(a) * unsigned(opacity) + 50u) / 100u);
+            }
+            vl.styled = std::move(mask);
+        }
+        visible.push_back(std::move(vl));
     }
     // One pass over the frame: per-pixel accumulators live on the stack, so
     // the old five full-frame int buffers (1.34 GB of scratch at 8192^2) are
@@ -474,29 +526,37 @@ void compositeLayers(Dib &d, const GraphDoc &doc, const std::vector<Layer> &laye
             unsigned char *p = bits + index * 4;
             unsigned int cover = 0, sumR = 0, sumG = 0, sumB = 0;
             for (const VisLayer &vl : visible) {
-                const unsigned char a = vl.layer->rgba[index * 4 + 3];
+                const unsigned char raw = vl.layer->rgba[index * 4 + 3];
+                const unsigned char a = vl.styled.empty() ? raw : vl.styled[index];
                 if (a == 0)
                     continue;
-                if (!coverageAlpha && !doc.uncertain && a != 255)
+                // The preview hides undecided pixels; the check must look at
+                // the verdict, not at the paint weight, because the styled
+                // mask scales that weight by the relation's opacity.
+                const bool undecided =
+                    vl.layer->state.size() > index
+                        ? vl.layer->state[index] == 2
+                        : raw != 255;
+                if (!coverageAlpha && !doc.uncertain && undecided)
                     continue;
                 if (average) {
-                    if (coverageAlpha) {
-                        const unsigned int wgt = a;
-                        cover += wgt;
-                        sumR += unsigned(vl.r) * wgt;
-                        sumG += unsigned(vl.g) * wgt;
-                        sumB += unsigned(vl.b) * wgt;
-                    } else {
-                        ++cover;
-                        sumR += vl.r;
-                        sumG += vl.g;
-                        sumB += vl.b;
-                    }
+                    const unsigned int wgt = a;
+                    cover += wgt;
+                    sumR += unsigned(vl.r) * wgt;
+                    sumG += unsigned(vl.g) * wgt;
+                    sumB += unsigned(vl.b) * wgt;
                 } else if (a == 255) {
                     p[0] = vl.b;
                     p[1] = vl.g;
                     p[2] = vl.r;
                     p[3] = 255;
+                } else if (transparent) {
+                    // Keep the verdict alpha instead of blending it into a
+                    // background: an undecided pixel stays semi-transparent.
+                    p[0] = vl.b;
+                    p[1] = vl.g;
+                    p[2] = vl.r;
+                    p[3] = a;
                 } else {
                     const unsigned int wgt = a;
                     const unsigned int inv = 255u - wgt;
@@ -510,10 +570,32 @@ void compositeLayers(Dib &d, const GraphDoc &doc, const std::vector<Layer> &laye
                 }
             }
             if (average && cover) {
-                p[0] = static_cast<unsigned char>(sumB / cover);
-                p[1] = static_cast<unsigned char>(sumG / cover);
-                p[2] = static_cast<unsigned char>(sumR / cover);
-                p[3] = 255;
+                const unsigned int w = std::min(cover, 255u);
+                const unsigned char avgB =
+                    static_cast<unsigned char>(sumB / cover);
+                const unsigned char avgG =
+                    static_cast<unsigned char>(sumG / cover);
+                const unsigned char avgR =
+                    static_cast<unsigned char>(sumR / cover);
+                if (transparent) {
+                    p[0] = avgB;
+                    p[1] = avgG;
+                    p[2] = avgR;
+                    p[3] = static_cast<unsigned char>(w);
+                } else {
+                    // Opaque output blends the measured coverage onto the
+                    // background instead of stamping the full stroke colour
+                    // at alpha 255, which discarded antialiasing and the
+                    // relation's opacity.
+                    const unsigned int inv = 255u - w;
+                    p[0] = static_cast<unsigned char>(
+                        (unsigned(avgB) * w + unsigned(p[0]) * inv + 127u) / 255u);
+                    p[1] = static_cast<unsigned char>(
+                        (unsigned(avgG) * w + unsigned(p[1]) * inv + 127u) / 255u);
+                    p[2] = static_cast<unsigned char>(
+                        (unsigned(avgR) * w + unsigned(p[2]) * inv + 127u) / 255u);
+                    p[3] = 255;
+                }
             }
         }
     }
@@ -564,7 +646,22 @@ bool GraphCanvas::create(HWND parent, HINSTANCE instance, GraphDoc *document) {
 
 void GraphCanvas::setLayers(std::vector<Layer> &&newLayers) {
     layers = std::move(newLayers);
+    layersHidden_ = false;
     rendering = false;
+    invalidate();
+}
+
+void GraphCanvas::hideLayers() {
+    if (layersHidden_)
+        return;
+    layersHidden_ = true;
+    invalidate();
+}
+
+void GraphCanvas::revealLayers() {
+    if (!layersHidden_)
+        return;
+    layersHidden_ = false;
     invalidate();
 }
 
@@ -579,9 +676,10 @@ void GraphCanvas::invalidate() {
 }
 
 void GraphCanvas::notifyViewChanged() {
-    // Synchronous: the parent bumps the render generation immediately, so
-    // queued outputs from an older render cannot touch layer vectors after
-    // this canvas has cleared them during a zoom/pan/resize.
+    // Synchronous: the parent bumps the render generation and hides the old
+    // layers immediately, so a wheel zoom, drag, resize or view edit never
+    // composites pixels from the previous coordinate frame under the new
+    // axes while waiting for the debounce.
     if (hwnd && GetParent(hwnd))
         SendMessageW(GetParent(hwnd), kMsgViewChanged, 0, 0);
 }
@@ -644,7 +742,8 @@ void GraphCanvas::paint() {
     if (createDib(screen, w, h, d)) {
         fillBackground(static_cast<unsigned char *>(d.bits), w, h, doc->background);
         drawGraph(d.dc, w, h, *doc, layers, rendering);
-        compositeLayers(d, *doc, layers);
+        if (!layersHidden_)
+            compositeLayers(d, *doc, layers);
         drawRenderingHint(d.dc, w, h, rendering);
         BitBlt(screen, 0, 0, w, h, d.dc, 0, 0, SRCCOPY);
         destroyDib(d);
@@ -698,6 +797,8 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
             const int h = std::max(1, int(rc.bottom - rc.top));
             const double fx = double(GET_X_LPARAM(lp)) / double(w);
             const double fy = double(GET_Y_LPARAM(lp)) / double(h);
+            const int px = GET_X_LPARAM(lp);
+            const int py = GET_Y_LPARAM(lp);
             if (doc->polar) {
                 // The plot maps r*cos(theta), r*sin(theta) into the fitted
                 // Cartesian box, so the pointer's polar coordinates are the
@@ -709,10 +810,10 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
                 double theta = std::atan2(wy, wx) * 180.0 / kPi;
                 if (theta < 0.0)
                     theta += 360.0;
-                cursorHook(theta, std::hypot(wx, wy), true);
+                cursorHook(theta, std::hypot(wx, wy), px, py, true);
             } else {
                 cursorHook(doc->xmin + fx * (doc->xmax - doc->xmin),
-                           doc->ymax - fy * (doc->ymax - doc->ymin), true);
+                           doc->ymax - fy * (doc->ymax - doc->ymin), px, py, true);
             }
             if (!tracking_) {
                 TRACKMOUSEEVENT tme{};
@@ -760,7 +861,7 @@ LRESULT GraphCanvas::handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSELEAVE:
         tracking_ = false;
         if (cursorHook)
-            cursorHook(0.0, 0.0, false);
+            cursorHook(0.0, 0.0, 0, 0, false);
         return 0;
     case WM_LBUTTONUP:
         if (dragging_) {
@@ -816,6 +917,9 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
         layer.width = width;
         layer.height = height;
         layer.color = rel.color;
+        layer.lineWidth = rel.lineWidth;
+        layer.dashed = rel.dashed;
+        layer.opacity = rel.opacity;
         layer.visible = rel.visible;
         layer.rgba.assign(std::size_t(width) * std::size_t(height) * 4, 0);
         char err[512] = {};
@@ -879,9 +983,27 @@ bool renderGraphBgra(const GraphDoc &doc, const RenderSettings &settings,
         if (error) error->set(GQ_ERR_RENDER, "Could not allocate image buffer");
         return false;
     }
-    fillBackground(static_cast<unsigned char *>(d.bits), width, height, doc.background);
-    drawGraph(d.dc, width, height, doc, layers, false);
-    compositeLayers(d, doc, layers, true);
+    if (settings.transparentBackground) {
+        std::fill_n(static_cast<unsigned char *>(d.bits),
+                    std::size_t(width) * std::size_t(height) * 4, 0u);
+        GraphDoc plain = doc;
+        plain.grid = false;
+        plain.axes = false;
+        plain.ticks = false;
+        drawGraph(d.dc, width, height, plain, layers, false);
+        compositeLayers(d, doc, layers, true, true);
+    } else {
+        fillBackground(static_cast<unsigned char *>(d.bits), width, height, doc.background);
+        drawGraph(d.dc, width, height, doc, layers, false);
+        // GDI leaves the alpha byte of a 32bpp DIB at 0 on the pixels it draws
+        // (grid, axes, ticks).  The opaque export promises an opaque image,
+        // so the background pass is made opaque before the layers blend in.
+        unsigned char *bits = static_cast<unsigned char *>(d.bits);
+        const std::size_t pixels = std::size_t(width) * std::size_t(height);
+        for (std::size_t i = 0; i < pixels; ++i)
+            bits[i * 4 + 3] = 255;
+        compositeLayers(d, doc, layers, true);
+    }
     bgra.resize(std::size_t(width) * std::size_t(height) * 4);
     std::memcpy(bgra.data(), d.bits, bgra.size());
     destroyDib(d);
@@ -901,7 +1023,7 @@ bool exportGraphPng(const GraphDoc &doc, const RenderSettings &settings,
         rgba[std::size_t(i) * 4 + 0] = bgra[std::size_t(i) * 4 + 2];
         rgba[std::size_t(i) * 4 + 1] = bgra[std::size_t(i) * 4 + 1];
         rgba[std::size_t(i) * 4 + 2] = bgra[std::size_t(i) * 4 + 0];
-        rgba[std::size_t(i) * 4 + 3] = 255;
+        rgba[std::size_t(i) * 4 + 3] = bgra[std::size_t(i) * 4 + 3];
     }
     // Provenance: the file records what it is a picture of and how much the
     // renderer actually proved, so an exported image can be checked later

@@ -50,6 +50,9 @@ struct Metrics {
 // the palette.  Safe to call again after WM_DPICHANGED.
 void init(HWND hwnd);
 void shutdown();
+// Rebuilds the cached palette from the current Windows colour / high-contrast
+// settings without recreating the fonts.  The caller repaints its windows.
+void refreshPalette();
 
 int scalePx(int dip);
 double scaleF(int dip);

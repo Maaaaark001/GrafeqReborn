@@ -56,9 +56,27 @@ const char *gq_stop_reason_name(int reason);
 typedef int (*GqProgressCallback)(const unsigned char *rgba,
                                   int width, int height,
                                   const GqStats *stats, void *user);
+/* Progressive callback that also receives the renderer's verdict mask:
+   width*height bytes, 0 = proven false, 1 = proven true, 2 = undecided.
+   The rgba alpha is a paint weight (measured coverage for an equality curve,
+   a flat 105 for an undecided pixel), so it cannot be read back as the
+   verdict; this mask can.  Same return convention as GqProgressCallback. */
+typedef int (*GqProgressStateCallback)(const unsigned char *rgba,
+                                       const unsigned char *state,
+                                       int width, int height,
+                                       const GqStats *stats, void *user);
 /* Cooperative cancellation callback for progressive rendering; return
    nonzero when the caller no longer needs this render. */
 typedef int (*GqCancelCallback)(void *user);
+
+/* A leaf of an earlier preview frame, for previous-frame reuse (P1-6).
+   verdict: 0 = proven false, 1 = proven true, 2 = still undecided.  The
+   leaves of one frame partition its view; clipping them to a view contained
+   in that one partitions the new view too. */
+typedef struct GqPrevLeaf {
+    double x0, x1, y0, y1;
+    int verdict;
+} GqPrevLeaf;
 
 /* Parse a relation. Returns 1 on success, 0 on failure.  The type string is
    "implicit", "explicit_x", "explicit_y", or "parametric". */
@@ -147,6 +165,52 @@ int gq_render_progressive_cancel(const char *relation,
                                  GqProgressCallback callback, void *user,
                                  GqCancelCallback cancel_cb,
                                  void *cancel_user,
+                                 unsigned char *rgba_out, int rgba_size,
+                                 char *errbuf, int errbuf_size,
+                                 char *typebuf, int typebuf_size,
+                                 GqStats *stats);
+
+/* Same as gq_render_progressive_seeded, but every frame also carries the
+   per-pixel verdict mask (see GqProgressStateCallback).  Purely additive: an
+   existing caller of gq_render_progressive_seeded keeps working. */
+int gq_render_progressive_state_seeded(const char *relation,
+                                       double xmin, double xmax,
+                                       double ymin, double ymax,
+                                       int width, int height, int timeout_ms,
+                                       double target_percent,
+                                       GqProgressStateCallback callback,
+                                       void *user,
+                                       GqCancelCallback cancel_cb,
+                                       void *cancel_user,
+                                       const GqPrevLeaf *prev_leaves,
+                                       int prev_count,
+                                       double prev_xmin, double prev_xmax,
+                                       double prev_ymin, double prev_ymax,
+                                       GqPrevLeaf *out_leaves,
+                                       int out_capacity, int *out_count,
+                                       unsigned char *rgba_out, int rgba_size,
+                                       char *errbuf, int errbuf_size,
+                                       char *typebuf, int typebuf_size,
+                                       GqStats *stats);
+
+/* Progressive render seeded with the leaves of an earlier frame (P1-6).
+   prev_leaves (prev_count entries, partitioning prev_xmin..prev_ymax) let a
+   view contained in the previous one skip work already proven.  When
+   out_leaves is non-null, up to out_capacity leaves of this frame are
+   written to it and their true count to out_count. */
+int gq_render_progressive_seeded(const char *relation,
+                                 double xmin, double xmax,
+                                 double ymin, double ymax,
+                                 int width, int height, int timeout_ms,
+                                 double target_percent,
+                                 GqProgressCallback callback, void *user,
+                                 GqCancelCallback cancel_cb,
+                                 void *cancel_user,
+                                 const GqPrevLeaf *prev_leaves, int prev_count,
+                                 double prev_xmin, double prev_xmax,
+                                 double prev_ymin, double prev_ymax,
+                                 GqPrevLeaf *out_leaves, int out_capacity,
+                                 int *out_count,
                                  unsigned char *rgba_out, int rgba_size,
                                  char *errbuf, int errbuf_size,
                                  char *typebuf, int typebuf_size,

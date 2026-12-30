@@ -9,6 +9,42 @@ int gq_payload_prepare(void);
 static int checks = 0;
 static int passed = 0;
 
+/* Captures the last frame of a progressive state-aware render. */
+struct StateCapture {
+    int width, height;
+    int truePixels, falsePixels, uncertainPixels;
+    int trueWithPartialAlpha;
+    int frames;
+};
+
+static int onStateFrame(const unsigned char *rgba, const unsigned char *state,
+                        int width, int height, const GqStats *stats,
+                        void *user) {
+    (void)stats;
+    struct StateCapture *c = (struct StateCapture *)user;
+    int t = 0, f = 0, u = 0, partial = 0;
+    int n = width * height;
+    for (int i = 0; i < n; ++i) {
+        if (state[i] == 1) {
+            ++t;
+            if (rgba[i * 4 + 3] != 255)
+                ++partial;
+        } else if (state[i] == 2) {
+            ++u;
+        } else {
+            ++f;
+        }
+    }
+    c->width = width;
+    c->height = height;
+    c->truePixels = t;
+    c->falsePixels = f;
+    c->uncertainPixels = u;
+    c->trueWithPartialAlpha = partial;
+    ++c->frames;
+    return 1;
+}
+
 static void check(int cond, const char *name) {
     ++checks;
     if (cond) {
@@ -79,6 +115,28 @@ int main(void) {
     check(gq_strerror(GQ_ERR_PARSE) != NULL && gq_strerror(GQ_ERR_PARSE)[0] != 0,
           "error codes have names");
     check(gq_strerror(12345) != NULL, "unknown code has a name");
+
+    /* The state-aware progressive API carries the renderer's verdict mask.
+       An equality curve stores edge coverage in the alpha channel, so a
+       proven curve pixel can have alpha < 255; the mask must still say 1. */
+    struct StateCapture cap;
+    memset(&cap, 0, sizeof cap);
+    memset(&stats, 0, sizeof stats);
+    stats.struct_size = (int)sizeof stats;
+    gq_set_binding_mode(1);
+    ok = gq_render_progressive_state_seeded(
+        "y=sin(x)", -3, 3, -2, 2, 160, 120, 4000, 99.9, onStateFrame, &cap,
+        NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, 0, NULL,
+        NULL, 0, err, (int)sizeof err, type, (int)sizeof type, &stats);
+    check(ok, "state-aware progressive render succeeds");
+    check(cap.frames > 0 && cap.width == 160 && cap.height == 120,
+          "state callback receives the frame");
+    check(cap.truePixels + cap.falsePixels + cap.uncertainPixels == 160 * 120,
+          "state mask covers every pixel");
+    check(cap.truePixels > 0 && cap.falsePixels > 0,
+          "state mask separates true from false pixels");
+    check(cap.trueWithPartialAlpha > 0,
+          "proven curve pixels with partial coverage still report true");
 
     printf("%d/%d abi checks passed\n", passed, checks);
     return passed == checks ? 0 : 1;

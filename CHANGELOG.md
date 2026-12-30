@@ -1,5 +1,77 @@
 # Changelog
 
+## 1.0.7 — 2026-12-28
+
+### Added
+
+- **Per-relation style**: line width, dash and opacity are stored in
+  `.gqjson` and applied by the GUI, preview and export.  A **Style…** command
+  edits the selected relation; saving to `.gqs` warns that the classic format
+  ignores these fields.
+- **Previous-frame reuse**: a progressive render whose view lies inside the
+  last frame seeds its frontier with the proven leaves of that frame, so deep
+  zoom re-evaluates only what changed.  Complete exports and antialiased
+  renders ignore the seed and stay pixel-identical.
+- **Frontier work queue**: non-curve renders split work dynamically across
+  cores, so odd and small image sizes scale too; the pixel verdicts are
+  identical to a single-threaded render.
+- **Export**: transparent-background PNG (RGBA), "Copy image" to the
+  clipboard, and headless batch export over a list of viewports
+  (`--export-batch`, `--export-dir`).
+- **Cursor readout** now names the verdict (true, false, uncertain) of every
+  relation under the pointer, with `~` marking a layer that is not final.
+- **High-contrast theme** support: the palette follows the system colours and
+  repaints on theme changes.
+- `.gqs` keeps polar ranges, display toggles, GPU preview, binding mode and
+  out-of-range views through an ignorable extension record; saving warns
+  before state is lost.
+
+### Fixed
+
+- **Opaque export keeps antialiasing and opacity**: the coverage-weighted
+  average is blended onto the background instead of stamping the full stroke
+  colour at alpha 255, and the GDI background pass (grid, axes, ticks) is
+  made opaque, so an opaque PNG is RGB with no transparent pixels.
+- **Preview with "uncertain" off** hides a pixel by the renderer's verdict,
+  not by its paint weight, so a relation with opacity below 100% no longer
+  disappears.
+- **Status readout** takes the verdict from the renderer's mask (new
+  `gq_render_progressive_state_seeded` C API), so a proven equality-curve
+  edge with partial coverage is reported as true, not uncertain.
+- **Leaf cache** is dropped when a document is opened or the binding mode is
+  toggled, so leaves of the old reading are never reused.
+- **Copy image** renders on a worker thread and touches the clipboard on the
+  UI thread, so a slow view no longer freezes the window.
+- **P2-1**: `native/main.cpp` is split into `app_state`, `render_jobs`,
+  `documents`, `dialogs` and `main_window` translation units.
+
+- The canvas hides the previous frame while a new view renders, so stale
+  pixels are never drawn under new axes.
+- Document saves (`.gqjson`, `.gqs`, export reports) are atomic.
+- `mini_json` rejects deep nesting, combines UTF-16 surrogate pairs and
+  refuses embedded NULs.
+- Reading a file that cannot be opened reports the reason instead of looking
+  like an empty document; `.gqs`/JSON reads are capped at 64 MiB.
+- `.gqs` export no longer rewrites ` and ` inside literal text and accepts
+  wide view ranges instead of failing.
+
+### Fixed (evaluation)
+
+- Real-gcd evaluation: a degenerate (point) argument interval no longer takes
+  the zero-upper-bound shortcut, so `gcd(0.5, 1) = 0.5` renders true again;
+  `A = |A|` and `-A = |A|` are rewritten to `A >= 0` / `A < 0`, removing the
+  timeouts on `A = |A|` views; fresh evaluation cache generations no longer
+  collide with cached shared subtrees, and the Arb evaluator gains a rigorous
+  first-order mean-value (AD) form used when plain interval evaluation is
+  undecided.
+- Square (`sinq`/`cosq`) and diamond (`sind`/`cosd`) trigonometric functions
+  follow GrafEq's measured definitions: a period-8 trapezoid and a period-4
+  triangle wave, with strict handling at the +/-1 `asin` endpoints; the GPU
+  preview shader matches.
+- The complete-render curve tracer hands any undecided pixel (or a timed-out
+  trace) to the general leaf prover, so `y = x^(1/3)` and similar views give
+  the same result regardless of machine speed.
+
 ## 1.0.6 — 2026-12-27
 
 ### Added

@@ -12,16 +12,25 @@ public:
     std::vector<Layer> layers;
     bool rendering = false;
     // Reports the data coordinates under the pointer (inside = false when it
-    // leaves), so the status strip can show a live readout.
-    std::function<void(double x, double y, bool inside)> cursorHook;
+    // leaves), so the status strip can show a live readout.  The pixel column
+    // and row are passed too, so the caller can look up the proof verdict of
+    // that canvas pixel in the rendered layers.
+    std::function<void(double x, double y, int px, int py, bool inside)> cursorHook;
 
     bool create(HWND parent, HINSTANCE instance, GraphDoc *document);
     void setLayers(std::vector<Layer> &&newLayers);
+    // Hide previously rendered pixels immediately when the document view or
+    // relation set changes, while retaining the buffers for startRender() to
+    // reuse.  The old layers belong to the old coordinate frame and must not
+    // be composited under the new axes during the render debounce.
+    void hideLayers();
+    void revealLayers();
     void setRendering(bool value);
     void invalidate();
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
 
 private:
+    bool layersHidden_ = false;
     bool dragging_ = false;
     bool tracking_ = false;
     bool dragPolar_ = false;
@@ -64,6 +73,10 @@ struct RenderSettings {
     // verdict.  The export engine is separate from the preview engine on
     // purpose: the preview trades exactness for latency, the export does not.
     int antialias = 2;
+    // Leave the background (and the grid/axes/ticks) transparent in the
+    // exported image: only the relation pixels carry alpha, so the PNG is
+    // RGBA and can be dropped onto another page.
+    bool transparentBackground = false;
     // Optional cancellation polled during a render (gq_render_ex_cancel).
     // The GUI export worker sets this so closing the window stops the render
     // instead of writing a half-finished PNG.

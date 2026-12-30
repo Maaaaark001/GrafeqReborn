@@ -38,7 +38,48 @@ CtlState *stateOf(HWND hwnd) {
     return reinterpret_cast<CtlState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 }
 
+// Mix two colours: percent 0 keeps `a`, 100 returns `b`.
+COLORREF blendColor(COLORREF a, COLORREF b, int percent) {
+    auto mix = [percent](int x, int y) { return x + ((y - x) * percent + 50) / 100; };
+    return RGB(mix(GetRValue(a), GetRValue(b)), mix(GetGValue(a), GetGValue(b)),
+               mix(GetBValue(a), GetBValue(b)));
+}
+
+bool highContrastActive() {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0))
+        return false;
+    return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
 void buildPalette() {
+    if (highContrastActive()) {
+        // High contrast: take the main roles from the system colour scheme
+        // so the UI keeps the user's contrast settings.  Hover/pressed tints
+        // are blended from the window and text colours, which stays readable
+        // in every high-contrast theme.
+        const COLORREF win = GetSysColor(COLOR_WINDOW);
+        const COLORREF winText = GetSysColor(COLOR_WINDOWTEXT);
+        g_palette.windowBg = win;
+        g_palette.surface = win;
+        g_palette.surfaceHover = blendColor(win, winText, 8);
+        g_palette.surfacePressed = blendColor(win, winText, 16);
+        g_palette.border = GetSysColor(COLOR_BTNSHADOW);
+        g_palette.borderStrong = GetSysColor(COLOR_BTNTEXT);
+        g_palette.text = winText;
+        g_palette.textMuted = winText;
+        g_palette.textDisabled = GetSysColor(COLOR_GRAYTEXT);
+        g_palette.accent = GetSysColor(COLOR_HIGHLIGHT);
+        g_palette.accentSoft = blendColor(win, winText, 18);
+        g_palette.primary = GetSysColor(COLOR_HIGHLIGHT);
+        g_palette.primaryHover = GetSysColor(COLOR_HIGHLIGHT);
+        g_palette.primaryPressed = GetSysColor(COLOR_HIGHLIGHT);
+        g_palette.textOnPrimary = GetSysColor(COLOR_HIGHLIGHTTEXT);
+        g_palette.danger = GetSysColor(COLOR_HIGHLIGHT);
+        g_palette.shadow = GetSysColor(COLOR_BTNSHADOW);
+        return;
+    }
     g_palette.windowBg = RGB(246, 247, 249);
     g_palette.surface = RGB(255, 255, 255);
     g_palette.surfaceHover = RGB(242, 244, 247);
@@ -382,6 +423,10 @@ void init(HWND hwnd) {
     g_metrics.scale = MulDiv(100, g_dpi, 96);
     buildPalette();
     createFonts();
+}
+
+void refreshPalette() {
+    buildPalette();
 }
 
 void shutdown() {

@@ -9,9 +9,12 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <condition_variable>
+#include <deque>
 #include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <thread>
 
 namespace gq {
@@ -66,6 +69,119 @@ inline unsigned long long rdtscNow() { return __builtin_ia32_rdtsc(); }
 inline unsigned long long rdtscNow() { return 0; }
 #endif
 
+// Pixel verdicts are combined with true dominating uncertain and uncertain
+// dominating false.  Sequential rendering writes directly; the frontier
+// workers in runBoxesParallel() share the same buffer and use relaxed atomic
+// RMWs so overlapping pixel ranges at sub-pixel box boundaries cannot race.
+struct StateBuffer {
+    std::vector<unsigned char> owned;
+    std::vector<unsigned char> *shared = nullptr;
+
+    void bind(std::vector<unsigned char> &external) {
+        shared = &external;
+    }
+    bool isShared() const { return shared != nullptr; }
+    std::vector<unsigned char> &vec() { return shared ? *shared : owned; }
+    const std::vector<unsigned char> &vec() const {
+        return shared ? *shared : owned;
+    }
+    void assign(size_t n, unsigned char value) { vec().assign(n, value); }
+    void resize(size_t n) { vec().resize(n); }
+    size_t size() const { return vec().size(); }
+    unsigned char *data() { return vec().data(); }
+    const unsigned char *data() const { return vec().data(); }
+    unsigned char &operator[](size_t i) { return vec()[i]; }
+    const unsigned char &operator[](size_t i) const { return vec()[i]; }
+    auto begin() { return vec().begin(); }
+    auto end() { return vec().end(); }
+    auto begin() const { return vec().begin(); }
+    auto end() const { return vec().end(); }
+};
+
+struct RenderTaskBox {
+    Box box;
+    int depth = 0;
+};
+
+struct ParallelBoxQueue {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<RenderTaskBox> tasks;
+    int active = 0;
+    bool finished = false;
+
+    void push(const RenderTaskBox &task) {
+        tasks.push_back(task);
+    }
+    bool pop(RenderTaskBox &out) {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this] { return !tasks.empty() || finished; });
+        if (tasks.empty())
+            return false;
+        out = tasks.front();
+        tasks.pop_front();
+        ++active;
+        return true;
+    }
+    void complete() {
+        std::lock_guard<std::mutex> lock(mutex);
+        --active;
+        if (active == 0 && tasks.empty()) {
+            finished = true;
+            cv.notify_all();
+        }
+    }
+};
+
+// ROADMAP P1-6: previous-frame seeding.  The leaves of one frame partition the
+// view that produced them, so clipping that partition to a contained view still
+// partitions it.  A proven verdict transfers to every sub-box (a proof on a box
+// is a proof on each of its points) and an undecided leaf is simply refined
+// again, so a seeded render produces the same verdicts as one from scratch
+// while skipping every evaluation above the old leaves.
+Box clipToView(const Box &b, double x0, double x1, double y0, double y1) {
+    return Box{std::max(b.x0, x0), std::min(b.x1, x1), std::max(b.y0, y0),
+               std::min(b.y1, y1)};
+}
+
+struct SeedSet {
+    std::vector<Box> decided; // proven true: fill without evaluating
+    std::vector<Box> pending; // still undecided: refine again
+};
+
+// GQ_NO_FAST_EVAL disables every double-interval pre-pass; the regression
+// tests compare the two paths pixel for pixel.
+bool fastEvalDisabled() {
+    static const bool v = []() {
+        const char *e = std::getenv("GQ_NO_FAST_EVAL");
+        return e && *e && std::string(e) != "0";
+    }();
+    return v;
+}
+
+// Step functions (floor, mod, sign, ...) jump on lines or grids, so the zero
+// set of a relation built from them is not a set of smooth branches.  The
+// curve tracer refines every cell that straddles a jump all the way to its
+// depth cap and then reports grey, while the ordinary subdivision renderer
+// decides those boxes directly (the interval enclosure is exact inside each
+// piece).  Send such equalities to the subdivision renderer.
+bool exprHasStepDiscontinuity(const Expr &e) {
+    switch (e.kind) {
+    case NodeKind::Floor: case NodeKind::Ceil: case NodeKind::Round:
+    case NodeKind::RoundDown: case NodeKind::Trunc: case NodeKind::Sign:
+    case NodeKind::Mod: case NodeKind::If: case NodeKind::Gcd:
+    case NodeKind::Lcm: case NodeKind::MultiInv: case NodeKind::Set:
+    case NodeKind::Param:
+        return true;
+    default:
+        break;
+    }
+    for (const auto &a : e.args)
+        if (a && exprHasStepDiscontinuity(*a))
+            return true;
+    return false;
+}
+
 struct Renderer {
     const Relation &rel;
     const RenderOptions &opt;
@@ -77,13 +193,21 @@ struct Renderer {
     bool curveUncertain = false;
     bool leafRefine = true;
     bool keepState = false;
+    bool keepLeaves = false;
+    std::vector<Box> pixelLeafBoxes;
     bool usesGcd = false;
+    // An And-rooted relation that contains an equality conjunct (binary
+    // naturals/primes, decimal digits, ...) has a one-dimensional zero set.
+    // The 2-D quadtree cannot prove branches whose arguments are
+    // discontinuous (mod, floor, gcd), so a leaf that stays Unknown must be
+    // reported uncertain instead of being dropped as if proven false.
+    bool hasEqConjunct = false;
     // The progressive frontier is classified by several threads at once, so
     // the counters and flags below are atomic.
     std::atomic<int> maxDepthSeen{0};
     std::atomic<bool> sawDepthCap{false};
     std::atomic<bool> wasCancelled{false};
-    std::vector<unsigned char> state; // 0=false, 1=true, 2=uncertain
+    StateBuffer state; // 0=false, 1=true, 2=uncertain
     // Equality relations are drawn as geometric curves with a fixed-width
     // stroke.  `coverage` holds the per-pixel stroke coverage (0..1); `state`
     // records whether the pixel was touched (true) or left unresolved.
@@ -127,7 +251,8 @@ struct Renderer {
 
     int startDepth = 0;
 
-    Renderer(const Relation &r, const RenderOptions &o, int depth0 = 0)
+    Renderer(const Relation &r, const RenderOptions &o, int depth0 = 0,
+             std::vector<unsigned char> *sharedState = nullptr)
         : rel(r), opt(o) {
         w = o.width;
         xmin = o.xmin; xmax = o.xmax;
@@ -140,19 +265,25 @@ struct Renderer {
         maxDepth = o.max_depth > 0 ? o.max_depth : 16;
         curveUncertain = o.curve_pixels_uncertain;
         usesGcd = exprUsesGcd(rel.root.get());
+        hasEqConjunct = rel.root && rel.root->kind == NodeKind::And &&
+                        hasEqualityConjunct(*rel.root);
         curveMode = isEqualityCurveRelation();
         if (const char *env = std::getenv("GQ_COMPAT_COLORS"))
             if (*env && std::string(env) != "0")
                 curveUncertain = true;
         leafRefine = o.leaf_refine;
         keepState = o.keep_state;
+        keepLeaves = o.keep_leaves && o.antialias <= 1;
         if (const char *env = std::getenv("GQ_LEAF_REFINE"))
             if (*env && std::string(env) != "0")
                 leafRefine = true;
         if (const char *env = std::getenv("GQ_NO_LEAF_REFINE"))
             if (*env && std::string(env) != "0")
                 leafRefine = false;
-        state.assign(size_t(w) * size_t(h), 0);
+        if (sharedState)
+            state.bind(*sharedState);
+        else
+            state.assign(size_t(w) * size_t(h), 0);
         start = Clock::now();
         if (o.deadline.time_since_epoch().count() != 0) {
             noDeadline = false;
@@ -164,6 +295,47 @@ struct Renderer {
             const int ms = o.timeout_ms > 0 ? o.timeout_ms : 4000;
             deadline = start + std::chrono::milliseconds(ms);
         }
+    }
+
+    // P1-6: seed this render from the previous frame's leaves.  Returns false
+    // when there is nothing to reuse: no leaves, a view that is not contained
+    // in the previous one, an equality-curve render or a supersampled render
+    // (whose verdicts are in other coordinates).
+    bool buildSeeds(const Box &root, SeedSet &out) const {
+        out.decided.clear();
+        out.pending.clear();
+        if (!opt.previous_leaves || opt.previous_leaves->empty() ||
+            opt.antialias > 1 || curveMode)
+            return false;
+        const Box &ov = opt.previous_view;
+        if (!(root.x0 >= ov.x0 && root.x1 <= ov.x1 && root.y0 >= ov.y0 &&
+              root.y1 <= ov.y1))
+            return false;
+        for (const PrevLeaf &L : *opt.previous_leaves) {
+            const Box b = clipToView(L.box, root.x0, root.x1, root.y0, root.y1);
+            if (!(b.x0 < b.x1 && b.y0 < b.y1))
+                continue;
+            if (L.verdict == 1)
+                out.decided.push_back(b);
+            else if (L.verdict == 2)
+                out.pending.push_back(expandToPixel(b));
+            // verdict 0: a decided-false region is already false in a fresh
+            // state buffer, so it needs no work.
+        }
+        return true;
+    }
+
+    // A pending seed that lies inside one output pixel is widened to that
+    // pixel so its leaf test samples the same cell a render from scratch
+    // would.  Sound: the pixel box is inside this view, and a witness point
+    // anywhere in the pixel still proves the pixel contains a solution.
+    Box expandToPixel(const Box &b) const {
+        int px0 = 0, px1 = 0, py0 = 0, py1 = 0;
+        pixelRange(b, px0, px1, py0, py1);
+        if (px1 - px0 != 1 || py1 - py0 != 1)
+            return b;
+        return Box{xmin + px0 * dx, xmin + px1 * dx, topY - py1 * dy,
+                   topY - py0 * dy};
     }
 
     bool expired() const {
@@ -198,23 +370,40 @@ struct Renderer {
     Tri evalPredicate(const Box &b) {
         ++evalCount;
         evalCheck();
+        // Decide the domain constraints first: outside them the relation is
+        // undefined, and where they all hold the original (uncleared,
+        // unguarded) form is evaluated instead of the cleared one, which is
+        // tighter near a pole.
+        bool domainAll = true;
+        for (const auto &p : rel.domainPredicates) {
+            Tri d = evalBoolFast(*p, b);
+            if (d == Tri::Unknown)
+                d = evalBool(*p, b);
+            if (d == Tri::False)
+                return Tri::False;
+            if (d != Tri::True)
+                domainAll = false;
+        }
+        const Expr &root =
+            (domainAll && rel.originalRoot) ? *rel.originalRoot : *rel.root;
+        const auto withDomain = [domainAll](Tri t) {
+            if (t == Tri::True && !domainAll)
+                return Tri::Unknown;
+            return t;
+        };
         // Double-precision interval pre-pass: decides the easy boxes at a
         // fraction of Arb's cost.  Anything it cannot prove falls through to
         // the rigorous evaluator, so the verdict is always sound.  The
         // GQ_NO_FAST_EVAL switch exists for the regression tests, which
         // compare the two paths pixel for pixel.
-        static const bool noFast = []() {
-            const char *v = std::getenv("GQ_NO_FAST_EVAL");
-            return v && *v && std::string(v) != "0";
-        }();
-        if (!noFast) {
+        if (!fastEvalDisabled()) {
             const unsigned long long t1 = stats ? rdtscNow() : 0;
-            const Tri fast = evalBoolFast(*rel.root, b);
+            const Tri fast = evalBoolFast(root, b);
             if (stats) cycPred += rdtscNow() - t1;
             if (fast != Tri::Unknown) {
                 ++fastCount;
                 if (fast == Tri::True) ++fastTrue; else ++fastFalse;
-                return fast;
+                return withDomain(fast);
             }
             // The box provably contains both a satisfying and a failing
             // point, so no sound evaluator can decide it: skip the Arb
@@ -222,19 +411,19 @@ struct Renderer {
             // the same Unknown.  Boxes without such witnesses still fall
             // through, so nothing that Arb could prove is lost.
             const unsigned long long t3 = stats ? rdtscNow() : 0;
-            const bool straddles = evalStraddlesFast(*rel.root, b);
+            const bool straddles = evalStraddlesFast(root, b);
             if (stats) cycStraddle += rdtscNow() - t3;
             if (straddles) {
                 ++fastStraddle;
-                return Tri::Unknown;
+                return withDomain(Tri::Unknown);
             }
         }
         ++arbCount;
         const unsigned long long t2 = stats ? rdtscNow() : 0;
-        const Tri t = evalBool(*rel.root, b);
+        const Tri t = evalBool(root, b);
         if (stats) cycArbPred += rdtscNow() - t2;
         if (t == Tri::True) ++arbTrue; else if (t == Tri::False) ++arbFalse; else ++arbUnknown;
-        return t;
+        return withDomain(t);
     }
 
     // Curve extraction compares cell verdicts across a grid.  Keep every
@@ -249,17 +438,38 @@ struct Renderer {
         // A cleared equality is only equivalent to the original relation on
         // the domain of the original denominators.  Intersect it with those
         // nonzero constraints before using it for coverage or curve tracing.
-        Tri t = evalBool(*rel.root, b);
+        // Where every constraint is proven on this box the original form is
+        // evaluated instead: near a pole the cleared polynomial can have a
+        // residual too small for the interval evaluator to separate from
+        // zero (e.g. sin(x) - y*x near x = 0).
+        bool domainAll = true;
+        Tri t = Tri::Unknown;
+        bool decided = false;
         for (const auto &p : rel.domainPredicates) {
-            if (t == Tri::False)
-                break;
             const Tri d = evalBool(*p, b);
             if (d == Tri::False) {
                 t = Tri::False;
+                decided = true;
                 break;
             }
             if (d != Tri::True)
+                domainAll = false;
+        }
+        if (!decided) {
+            // The cleared form is the one the curve tracer is defined on.  It
+            // is evaluated on every box (the domain predicates above guard
+            // the cleared denominators) and the original form is tried as
+            // well when it is defined on the whole box: for some expressions
+            // the original form is the tighter one, for others (sin(x)/x near
+            // the pole) the cleared form is, through the mean-value form.
+            t = evalBool(*rel.root, b);
+            if (!domainAll && t == Tri::True)
                 t = Tri::Unknown;
+            if (t == Tri::Unknown && domainAll && rel.originalRoot) {
+                const Tri o = evalBool(*rel.originalRoot, b);
+                if (o != Tri::Unknown)
+                    t = o;
+            }
         }
         if (stats) cycArbPred += rdtscNow() - t0;
         if (t == Tri::True) ++arbTrue;
@@ -284,20 +494,38 @@ struct Renderer {
         if (py1 <= py0) py1 = std::min(h, py0 + 1);
     }
 
+    void combineState(size_t index, unsigned char value) {
+        if (value == 0)
+            return;
+        if (!state.isShared()) {
+            unsigned char &s = state[index];
+            if (value == 1)
+                s = 1;
+            else if (s != 1)
+                s = 2;
+            return;
+        }
+        std::atomic_ref<unsigned char> ref(state[index]);
+        unsigned char cur = ref.load(std::memory_order_relaxed);
+        for (;;) {
+            const unsigned char want =
+                value == 1 ? 1 : (cur == 1 ? 1 : 2);
+            if (want == cur)
+                return;
+            if (ref.compare_exchange_weak(cur, want,
+                                          std::memory_order_relaxed))
+                return;
+        }
+    }
+
     void fillRect(const Box &b, unsigned char value) {
         int px0, px1, py0, py1;
         pixelRange(b, px0, px1, py0, py1);
         if (value == 0)
             return;
-        for (int y = py0; y < py1; ++y) {
-            unsigned char *row = state.data() + size_t(y) * size_t(w);
-            for (int x = px0; x < px1; ++x) {
-                if (value == 1)
-                    row[x] = 1;
-                else if (row[x] != 1)
-                    row[x] = 2;
-            }
-        }
+        for (int y = py0; y < py1; ++y)
+            for (int x = px0; x < px1; ++x)
+                combineState(size_t(y) * size_t(w) + size_t(x), value);
     }
 
     void markCenterPixel(const Box &b, unsigned char value) {
@@ -307,11 +535,7 @@ struct Renderer {
         int i = int(std::floor((topY - cy) / dy));
         j = std::max(0, std::min(w - 1, j));
         i = std::max(0, std::min(h - 1, i));
-        unsigned char &s = state[size_t(i) * size_t(w) + size_t(j)];
-        if (value == 1)
-            s = 1;
-        else if (s != 1)
-            s = 2;
+        combineState(size_t(i) * size_t(w) + size_t(j), value);
     }
 
     // A quadtree box that crosses a pixel boundary reports a two-pixel
@@ -334,11 +558,75 @@ struct Renderer {
     // emptiness; if that still does not settle it, report Unknown so callers
     // paint an uncertain pixel instead of silently dropping the curve.
     bool isEqualityCurveRelation() const {
+        static const bool noCurve = []() {
+            const char *e = std::getenv("GQ_NO_CURVE");
+            return e && *e && std::string(e) != "0";
+        }();
+        if (noCurve)
+            return false;
         return rel.root && rel.root->kind == NodeKind::Eq &&
-               rel.root->args.size() == 2 && !usesGcd;
+               rel.root->args.size() == 2 && !usesGcd &&
+               !exprHasStepDiscontinuity(*rel.root);
+    }
+
+    static bool hasEqualityConjunct(const Expr &e) {
+        if (e.kind == NodeKind::Eq)
+            return true;
+        if (e.kind == NodeKind::And) {
+            for (const auto &a : e.args)
+                if (a && hasEqualityConjunct(*a))
+                    return true;
+        }
+        return false;
     }
 
     enum class LeafProof { Empty, Solution, Unknown };
+
+    // Decide a leaf of an equality conjunction by splitting it a few levels:
+    // a sub-box can be proven to contain a solution by IVT or a point sample
+    // even when the whole pixel straddles a domain boundary (the reference
+    // form x=y && abs(x)<=1 && abs(y)<=1 leaves its edge pixels ambiguous at
+    // pixel resolution).  Nothing is ever called empty without a proof.
+    LeafProof proveLeafConjunct(const Box &b, int extraDepth) {
+        if (timedOut || wasCancelled)
+            return LeafProof::Unknown;
+        const Tri t = evalPredicate(b);
+        if (t == Tri::False)
+            return LeafProof::Empty;
+        bool undecided = false;
+        double wx = 0.0, wy = 0.0;
+        if (sampleLeafEscalated(b, undecided, wx, wy))
+            return LeafProof::Solution;
+        if (undecided)
+            return LeafProof::Unknown;
+        // A domain-boundary corner (abs(x)<=1 at x=1) can be the only
+        // witness inside a pixel; the centre/quarter samples miss it.
+        const double xs[2] = {b.x0, b.x1};
+        const double ys[2] = {b.y0, b.y1};
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j)
+                if (samplePoint(xs[j], ys[i]) == Tri::True)
+                    return LeafProof::Solution;
+        if (extraDepth <= 0)
+            return LeafProof::Unknown;
+        const double xm = 0.5 * (b.x0 + b.x1);
+        const double ym = 0.5 * (b.y0 + b.y1);
+        if (xm == b.x0 || xm == b.x1 || ym == b.y0 || ym == b.y1)
+            return LeafProof::Unknown;
+        bool unknown = false;
+        const Box children[4] = {
+            {b.x0, xm, b.y0, ym}, {xm, b.x1, b.y0, ym},
+            {b.x0, xm, ym, b.y1}, {xm, b.x1, ym, b.y1},
+        };
+        for (const Box &c : children) {
+            const LeafProof p = proveLeafConjunct(c, extraDepth - 1);
+            if (p == LeafProof::Solution)
+                return p;
+            if (p == LeafProof::Unknown)
+                unknown = true;
+        }
+        return unknown ? LeafProof::Unknown : LeafProof::Empty;
+    }
 
     LeafProof proveLeaf(const Box &b, int extraDepth) {
         if (timedOut || wasCancelled)
@@ -411,7 +699,11 @@ struct Renderer {
                exprContinuousOnBox(*rel.root->args[1], b);
     }
 
-    void markCurveUncertainBox(const Box &b) {
+    void markCurveUncertainBox(const Box &b, const char *why = "?") {
+        if (std::getenv("GQ_DEBUG_POLE"))
+            std::fprintf(stderr,
+                         "uncertain box x=[%.9g,%.9g] y=[%.9g,%.9g] why=%s\n",
+                         b.x0, b.x1, b.y0, b.y1, why);
         int px0, px1, py0, py1;
         pixelRange(b, px0, px1, py0, py1);
         for (int y = py0; y < py1; ++y) {
@@ -588,7 +880,9 @@ struct Renderer {
     }
 
     void splitCurveCell(const Box &b, int depthLeft) {
-        if (depthLeft <= 0 || timedOut || wasCancelled) {
+        if (timedOut || wasCancelled)
+            return;
+        if (depthLeft <= 0) {
             // A cell that reached the refinement limit while a denominator
             // is still not proven nonzero is dropped rather than painted as
             // an uncertain band.  An undefined pole is not a branch and a
@@ -610,13 +904,13 @@ struct Renderer {
                 if (!domainTrue)
                     return;
             }
-            markCurveUncertainBox(b);
+            markCurveUncertainBox(b, "depth");
             return;
         }
         const double xm = 0.5 * (b.x0 + b.x1);
         const double ym = 0.5 * (b.y0 + b.y1);
         if (xm == b.x0 || xm == b.x1 || ym == b.y0 || ym == b.y1) {
-            markCurveUncertainBox(b);
+            markCurveUncertainBox(b, "unsplittable");
             return;
         }
         const Box children[4] = {
@@ -928,6 +1222,18 @@ struct Renderer {
             renderCurveStage(stage);
             populateResult(res, timedOut.load(), false);
             const int total = w * h;
+            const bool curveStageTimedOut = timedOut.load();
+            // The curve tracer has thrashed (dense, non-smooth solution set):
+            // hand the remaining work to the general frontier renderer, which
+            // decides pixels with the leaf prover instead of leaving them
+            // uncertain.
+            if (curveStageTimedOut ||
+                (stage >= 2 && total > 0 &&
+                 res.pixels_uncertain > total / 8)) {
+                timedOut = false;
+                curveMode = false;
+                return runProgressive(res, targetPercent, progress, user);
+            }
             const double coverage =
                 total > 0 ? 100.0 * double(total - res.pixels_uncertain) /
                                     double(total)
@@ -1112,6 +1418,25 @@ struct Renderer {
     bool equationIVTInOr(const Expr &e, const Box &b) {
         if (e.kind == NodeKind::Eq)
             return ivtForEquality(e, b);
+        if (e.kind == NodeKind::And) {
+            std::vector<const Expr *> conjuncts;
+            collectConjuncts(e, conjuncts);
+            const Expr *eq = nullptr;
+            for (const Expr *c : conjuncts)
+                if (c->kind == NodeKind::Eq) {
+                    eq = c;
+                    break;
+                }
+            if (!eq)
+                return false;
+            for (const Expr *c : conjuncts) {
+                if (c == eq)
+                    continue;
+                if (evalBool(*c, b) != Tri::True)
+                    return false;
+            }
+            return ivtForEquality(*eq, b);
+        }
         if (e.kind == NodeKind::Or) {
             for (const auto &a : e.args)
                 if (a && equationIVTInOr(*a, b))
@@ -1133,30 +1458,7 @@ struct Renderer {
     bool equationIVT(const Box &b) {
         if (!rel.root)
             return false;
-        if (rel.root->kind == NodeKind::Eq)
-            return ivtForEquality(*rel.root, b);
-        if (rel.root->kind == NodeKind::Or)
-            return equationIVTInOr(*rel.root, b);
-        if (rel.root->kind == NodeKind::And) {
-            std::vector<const Expr *> conjuncts;
-            collectConjuncts(*rel.root, conjuncts);
-            const Expr *eq = nullptr;
-            for (const Expr *c : conjuncts)
-                if (c->kind == NodeKind::Eq) {
-                    eq = c;
-                    break;
-                }
-            if (!eq)
-                return false;
-            for (const Expr *c : conjuncts) {
-                if (c == eq)
-                    continue;
-                if (evalBool(*c, b) != Tri::True)
-                    return false;
-            }
-            return ivtForEquality(*eq, b);
-        }
-        return false;
+        return equationIVTInOr(*rel.root, b);
     }
 
     // Decide whether a one-pixel box contains a solution.  `undecided` is
@@ -1176,11 +1478,7 @@ struct Renderer {
         int i = int(std::floor((topY - y) / dy));
         j = std::max(0, std::min(w - 1, j));
         i = std::max(0, std::min(h - 1, i));
-        unsigned char &s = state[size_t(i) * size_t(w) + size_t(j)];
-        if (value == 1)
-            s = 1;
-        else if (s != 1)
-            s = 2;
+        combineState(size_t(i) * size_t(w) + size_t(j), value);
     }
 
     // GrafEq rule 3 (manual section 12.2): a region within a single pixel
@@ -1324,12 +1622,10 @@ struct Renderer {
                         const LeafProof proof = proveLeaf(ib, 2);
                         if (proof == LeafProof::Empty)
                             continue;
-                        unsigned char &s =
-                            state[size_t(y) * size_t(w) + size_t(x)];
-                        if (proof == LeafProof::Solution && found == 1)
-                            s = 1;
-                        else if (s != 1)
-                            s = 2;
+                        combineState(size_t(y) * size_t(w) + size_t(x),
+                                     (proof == LeafProof::Solution && found == 1)
+                                         ? 1
+                                         : 2);
                         continue;
                     }
                     bool undecided = false;
@@ -1341,17 +1637,18 @@ struct Renderer {
                         else
                             markCenterPixel(ib, found);
                     } else if (rayWitness(ib, wx, wy)) {
-                        unsigned char &s =
-                            state[size_t(y) * size_t(w) + size_t(x)];
-                        if (found == 1)
-                            s = 1;
-                        else if (s != 1)
-                            s = 2;
+                        combineState(size_t(y) * size_t(w) + size_t(x), found);
                     } else if (undecided) {
-                        unsigned char &s =
-                            state[size_t(y) * size_t(w) + size_t(x)];
-                        if (s != 1)
-                            s = 2;
+                        combineState(size_t(y) * size_t(w) + size_t(x), 2);
+                    } else if (hasEqConjunct) {
+                        // Unproven leaf of an equality conjunction: try to
+                        // resolve it by splitting a little; only report
+                        // uncertain when nothing could be proven.
+                        const LeafProof proof = proveLeafConjunct(ib, 2);
+                        if (proof == LeafProof::Solution)
+                            combineState(size_t(y) * size_t(w) + size_t(x), found);
+                        else if (proof == LeafProof::Unknown)
+                            combineState(size_t(y) * size_t(w) + size_t(x), 2);
                     }
                 }
             }
@@ -1384,6 +1681,18 @@ struct Renderer {
         }
         if (undecided) {
             fillRect(b, 2);
+            return;
+        }
+        if (hasEqConjunct) {
+            // The interval predicate of the box was Unknown; no sample or
+            // IVT proved a solution, and nothing proved the box empty.
+            // Split a little before giving up; report uncertain only when
+            // nothing could be proven.
+            const LeafProof proof = proveLeafConjunct(b, 2);
+            if (proof == LeafProof::Solution)
+                markCenterPixel(b, found);
+            else if (proof == LeafProof::Unknown)
+                fillRect(b, 2);
             return;
         }
         // Definitely false everywhere we could look.  The usual reason the
@@ -1436,13 +1745,182 @@ struct Renderer {
             renderBox(child, depth + 1);
     }
 
+    void mergeWorkerStats(const Renderer &other) {
+        evalCount += other.evalCount.load();
+        if (other.maxDepthSeen.load() > maxDepthSeen.load())
+            maxDepthSeen.store(other.maxDepthSeen.load());
+        if (other.timedOut.load())
+            timedOut = true;
+        if (other.wasCancelled.load())
+            wasCancelled = true;
+        if (other.sawDepthCap.load())
+            sawDepthCap = true;
+        fastCount += other.fastCount.load();
+        arbCount += other.arbCount.load();
+        escalateCount += other.escalateCount.load();
+        fastTrue += other.fastTrue.load();
+        fastFalse += other.fastFalse.load();
+        arbTrue += other.arbTrue.load();
+        arbFalse += other.arbFalse.load();
+        arbUnknown += other.arbUnknown.load();
+        fastSign += other.fastSign.load();
+        arbSign += other.arbSign.load();
+        fastStraddle += other.fastStraddle.load();
+        cycFast += other.cycFast.load();
+        cycArb += other.cycArb.load();
+        cycPred += other.cycPred.load();
+        cycArbPred += other.cycArbPred.load();
+        cycStraddle += other.cycStraddle.load();
+    }
+
+    // Parallel traversal of the same quadtree used by the single-thread path.
+    // Root boxes are pre-split to a power-of-two depth and workers steal them
+    // from a shared queue, so odd image dimensions and uneven curve regions
+    // are covered without changing box boundaries or the proof classification.
+    // Overlapping pixel writes are combined atomically by combineState().
+    void runBoxesParallel(int threads) {
+        ParallelBoxQueue queue;
+        const int want = std::max(2, std::min(threads, 64));
+        int extra = 0;
+        while (extra < 4 && (1 << (2 * extra)) < want * 8)
+            ++extra;
+        const int minSide = std::min(w, h);
+        while (extra > 0 && (minSide >> extra) < 4)
+            --extra;
+        while (extra > 0 && startDepth + extra > maxDepth)
+            --extra;
+        const int taskDepth = startDepth + extra;
+
+        auto appendTasks = [&](auto &&self, const Box &b, int depth) -> void {
+            if (depth >= taskDepth) {
+                queue.push(RenderTaskBox{b, depth});
+                return;
+            }
+            const double xm = 0.5 * (b.x0 + b.x1);
+            const double ym = 0.5 * (b.y0 + b.y1);
+            if (xm == b.x0 || xm == b.x1 || ym == b.y0 || ym == b.y1) {
+                queue.push(RenderTaskBox{b, depth});
+                return;
+            }
+            const Box children[4] = {
+                {b.x0, xm, b.y0, ym},
+                {xm, b.x1, b.y0, ym},
+                {b.x0, xm, ym, b.y1},
+                {xm, b.x1, ym, b.y1},
+            };
+            for (const Box &child : children)
+                self(self, child, depth + 1);
+        };
+        appendTasks(appendTasks, Box{xmin, xmax, ymin, ymax}, startDepth);
+
+        RenderOptions workerOpts = opt;
+        if (!noDeadline)
+            workerOpts.deadline = deadline;
+        else {
+            workerOpts.deadline = Clock::time_point{};
+            workerOpts.timeout_ms = -1;
+        }
+        std::vector<std::unique_ptr<Renderer>> workers;
+        workers.reserve(std::size_t(want));
+        for (int i = 0; i < want; ++i)
+            workers.push_back(std::make_unique<Renderer>(
+                rel, workerOpts, 0, &state.vec()));
+
+        auto drain = [&queue](Renderer &renderer) {
+            RenderTaskBox task;
+            while (queue.pop(task)) {
+                renderer.renderBox(task.box, task.depth);
+                queue.complete();
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(std::size_t(want - 1));
+        for (int i = 1; i < want; ++i)
+            pool.emplace_back([&, i] { drain(*workers[std::size_t(i)]); });
+        drain(*workers[0]);
+        for (std::thread &t : pool)
+            t.join();
+        for (const std::unique_ptr<Renderer> &worker : workers)
+            mergeWorkerStats(*worker);
+    }
+
     void run(RenderResult &res) {
         const unsigned long long tRun0 = stats ? rdtscNow() : 0;
         if (curveMode) {
+            const auto tCurve0 = Clock::now();
+            // Give the curve tracer a bounded share of the render budget: a
+            // dense, non-smooth solution set makes its bisection thrash for
+            // the whole timeout.  If it runs out of time or leaves most of
+            // the image undecided, the general box renderer gets the rest.
+            const Clock::time_point savedDeadline = deadline;
+            const bool savedNoDeadline = noDeadline;
+            if (!noDeadline) {
+                const auto sub = (deadline - start) / 4;
+                const Clock::time_point subDeadline = start + sub;
+                if (subDeadline < deadline)
+                    deadline = subDeadline;
+            }
             renderCurveImage();
+            const bool curveTimedOut = timedOut.load();
+            deadline = savedDeadline;
+            noDeadline = savedNoDeadline;
+            if (std::getenv("GQ_DEBUG_FB")) {
+                size_t nu0 = 0;
+                for (unsigned char s : state)
+                    if (s == 2) ++nu0;
+                std::fprintf(stderr, "curve stage %.1f ms nu=%zu timedout=%d\\n",
+                             std::chrono::duration<double, std::milli>(
+                                 Clock::now() - tCurve0).count(), nu0,
+                             int(curveTimedOut));
+            }
+            // The geometric curve tracer refines to a sub-pixel limit.  For
+            // relations with dense, non-smooth solution sets it can leave
+            // most of the image undecided; the general box renderer decides
+            // those pixels with the leaf prover, so fall back to it instead
+            // of returning a mostly-uncertain picture.
+            size_t nu = 0;
+            for (unsigned char s : state)
+                if (s == 2)
+                    ++nu;
+            // Any pixel the curve tracer could not decide is handed to the
+            // general renderer: it decides pixels with the leaf prover, and
+            // for an odd-root curve like y = x^(1/3) that resolves the whole
+            // image instead of leaving a grey band.  Leaving this to the
+            // timeout (the curve tracer gets a quarter of the budget) made
+            // the output depend on machine speed.
+            if (nu > 0 || curveTimedOut) {
+                timedOut = false;
+                curveMode = false;
+                state.assign(size_t(w) * size_t(h), 0);
+                coverage.assign(size_t(w) * size_t(h), 0.0f);
+                Box rootBox{xmin, xmax, ymin, ymax};
+                const unsigned hwThreads = std::thread::hardware_concurrency();
+                const bool forceSingle =
+                    std::getenv("GQ_SINGLE_THREAD") != nullptr;
+                const long long pixels = 1LL * w * h;
+                const bool useParallel =
+                    !forceSingle && hwThreads >= 2 && pixels >= 120LL * 120LL;
+                if (useParallel)
+                    runBoxesParallel(int(std::min<unsigned>(hwThreads, 64)));
+                else
+                    renderBox(rootBox, startDepth);
+                if (std::getenv("GQ_DEBUG_FB"))
+                    std::fprintf(stderr, "fallback general done %.1f ms\\n",
+                                 std::chrono::duration<double, std::milli>(
+                                     Clock::now() - tCurve0).count());
+            }
         } else {
             Box rootBox{xmin, xmax, ymin, ymax};
-            renderBox(rootBox, startDepth);
+            const unsigned hwThreads = std::thread::hardware_concurrency();
+            const bool forceSingle =
+                std::getenv("GQ_SINGLE_THREAD") != nullptr;
+            const long long pixels = 1LL * w * h;
+            const bool useParallel =
+                !forceSingle && hwThreads >= 2 && pixels >= 120LL * 120LL;
+            if (useParallel)
+                runBoxesParallel(int(std::min<unsigned>(hwThreads, 64)));
+            else
+                renderBox(rootBox, startDepth);
         }
         int nt = 0, nf = 0, nu = 0;
         for (unsigned char s : state) {
@@ -1460,22 +1938,22 @@ struct Renderer {
         res.max_depth_reached = maxDepthSeen;
         res.antialias_applied = opt.antialias < 1 ? 1 : opt.antialias;
         if (keepState)
-            res.state = state;
+            res.state = state.vec();
         // Record *why* the tree stopped.  "No uncertain pixels" and "ran out
         // of time" both used to look like complete = true, which made a
         // truncated render indistinguishable from a finished one.
         if (timedOut)
             res.stop_reason = StopReason::Timeout;
-        else if (wasCancelled) {
+        else if (wasCancelled)
             res.stop_reason = StopReason::Cancelled;
-            res.complete = false;
-        }
         else if (sawDepthCap)
             res.stop_reason = StopReason::DepthCap;
         else if (nu > 0)
             res.stop_reason = StopReason::LeafLimit;
         else
             res.stop_reason = StopReason::FrontierExhausted;
+        if (timedOut || wasCancelled)
+            res.complete = false;
         res.eval_count = evalCount;
         if (stats) {
             const unsigned long long totalCyc = rdtscNow() - tRun0;
@@ -1610,7 +2088,7 @@ struct Renderer {
         res.max_depth_reached = maxDepthSeen;
         res.antialias_applied = opt.antialias < 1 ? 1 : opt.antialias;
         if (keepState)
-            res.state = state; // supersamplers need the per-pixel verdicts
+            res.state = state.vec(); // supersamplers need the per-pixel verdicts
         res.eval_count = evalCount;
         res.time_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         res.type = relationTypeName(rel);
@@ -1645,7 +2123,8 @@ struct Renderer {
                             std::vector<Box> &uncertainOut,
                             std::vector<Box> &nextOut,
                             std::vector<LeafPixel> &truePix,
-                            std::vector<LeafPixel> &uncPix) {
+                            std::vector<LeafPixel> &uncPix,
+                            std::vector<Box> &pixelBoxesOut) {
         if (timedOut || (opt.cancelled && opt.cancelled())) {
             nextOut.push_back(b);
             return;
@@ -1664,6 +2143,7 @@ struct Renderer {
         int px0, px1, py0, py1;
         pixelRange(b, px0, px1, py0, py1);
         if (isLeafBox(b, px0, px1, py0, py1)) {
+            pixelBoxesOut.push_back(b);
             const bool equalityCurve = isEqualityCurveRelation();
             // A leaf box can still straddle a pixel boundary.  Decide each
             // pixel it touches the way the complete renderer does, and
@@ -1700,6 +2180,16 @@ struct Renderer {
                             truePix.push_back(LeafPixel{x, y});
                     } else if (undecided) {
                         uncPix.push_back(LeafPixel{x, y});
+                    } else if (hasEqConjunct) {
+                        const LeafProof proof = proveLeafConjunct(cell, 2);
+                        if (proof == LeafProof::Solution) {
+                            if (curveUncertain)
+                                uncPix.push_back(LeafPixel{x, y});
+                            else
+                                truePix.push_back(LeafPixel{x, y});
+                        } else if (proof == LeafProof::Unknown) {
+                            uncPix.push_back(LeafPixel{x, y});
+                        }
                     }
                 }
             }
@@ -1730,10 +2220,25 @@ struct Renderer {
         resolvedUncertain.clear();
         resolvedTruePixels.clear();
         resolvedUncertainPixels.clear();
+        pixelLeafBoxes.clear();
         frontier.clear();
-        frontier.push_back(Box{xmin, xmax, ymin, ymax});
         const double target = targetPercent > 0.0 ? std::min(100.0, targetPercent) : 100.0;
         int depth = 0;
+        // P1-6: seed from the previous frame when its view contains this one.
+        SeedSet seeds;
+        // Only preview targets reuse the previous frame; a complete render
+        // (target 100) always starts from scratch so its precision never
+        // depends on an earlier frame.
+        const bool previewTarget = targetPercent < 100.0 - 1e-9;
+        if (previewTarget && buildSeeds(Box{xmin, xmax, ymin, ymax}, seeds)) {
+            resolvedTrue = std::move(seeds.decided);
+            frontier = std::move(seeds.pending);
+            // Start one pass in so the first pass emits a frame instead of
+            // holding the screen until the second pass.
+            depth = 1;
+        } else {
+            frontier.push_back(Box{xmin, xmax, ymin, ymax});
+        }
         bool emitted = false;
         auto cancelled = [&]() {
             return opt.cancelled && opt.cancelled();
@@ -1752,6 +2257,7 @@ struct Renderer {
                 struct Part {
                     std::vector<Box> t, u, n;
                     std::vector<LeafPixel> tp, up;
+                    std::vector<Box> pb;
                 };
                 const int nthreads = int(std::min<unsigned>(hw, 8));
                 const std::vector<Box> &front = frontier;
@@ -1771,7 +2277,7 @@ struct Renderer {
                         p.n.reserve((hi - lo) + 1);
                         for (std::size_t i = lo; i < hi; ++i)
                             processFrontierBox(front[i], depth, p.t, p.u, p.n,
-                                               p.tp, p.up);
+                                               p.tp, p.up, p.pb);
                     });
                 }
                 for (auto &th : pool)
@@ -1784,13 +2290,15 @@ struct Renderer {
                                               p.tp.end());
                     resolvedUncertainPixels.insert(resolvedUncertainPixels.end(),
                                                    p.up.begin(), p.up.end());
+                    pixelLeafBoxes.insert(pixelLeafBoxes.end(), p.pb.begin(),
+                                          p.pb.end());
                     next.insert(next.end(), p.n.begin(), p.n.end());
                 }
             } else {
                 for (const Box &b : frontier)
                     processFrontierBox(b, depth, resolvedTrue, resolvedUncertain,
                                        next, resolvedTruePixels,
-                                       resolvedUncertainPixels);
+                                       resolvedUncertainPixels, pixelLeafBoxes);
             }
             if (cancelled())
                 wasCancelled = true;
@@ -1837,6 +2345,19 @@ struct Renderer {
             populateResult(res, timedOut, opt.preview_antialias);
             if (progress)
                 progress(res, user);
+        }
+        if (keepLeaves) {
+            res.leaves.clear();
+            res.leaves.reserve(resolvedTrue.size() + resolvedUncertain.size() +
+                               pixelLeafBoxes.size() + frontier.size());
+            for (const Box &b : resolvedTrue)
+                res.leaves.push_back(PrevLeaf{b, 1});
+            for (const Box &b : resolvedUncertain)
+                res.leaves.push_back(PrevLeaf{b, 2});
+            for (const Box &b : pixelLeafBoxes)
+                res.leaves.push_back(PrevLeaf{b, 2});
+            for (const Box &b : frontier)
+                res.leaves.push_back(PrevLeaf{b, 2});
         }
         if (const char *dbg = std::getenv("GQ_RENDER_STATS"))
             if (*dbg && std::string(dbg) != "0")
@@ -2211,6 +2732,48 @@ bool cancelEqualAdditiveTerms(const std::shared_ptr<Expr> &left,
     return true;
 }
 
+// An If(cond, value, 0/0) node is the parser's domain-guard idiom (inverse
+// functions, cleared poles): outside cond the value is undefined.  Hoist the
+// guard into domainPredicates and keep only the value, so the equality root
+// stays a plain F = 0 equation the curve renderer can trace; an If anywhere
+// under the root would force the general path, whose pixel verdicts differ
+// from the traced curve.
+bool isUndefinedMarker(const Expr *e) {
+    return e && e->kind == NodeKind::Div && e->args.size() == 2 &&
+           e->args[0] && e->args[0]->kind == NodeKind::Number &&
+           e->args[0]->number == 0.0 && e->args[1] &&
+           e->args[1]->kind == NodeKind::Number && e->args[1]->number == 0.0;
+}
+
+std::shared_ptr<Expr>
+extractDomainGuards(const std::shared_ptr<Expr> &e,
+                    std::vector<std::shared_ptr<Expr>> &guards) {
+    if (!e)
+        return e;
+    if (e->kind == NodeKind::If && e->args.size() == 3 &&
+        isUndefinedMarker(e->args[2].get())) {
+        if (e->args[0])
+            guards.push_back(e->args[0]);
+        return extractDomainGuards(e->args[1], guards);
+    }
+    bool changed = false;
+    std::vector<std::shared_ptr<Expr>> args;
+    args.reserve(e->args.size());
+    for (const auto &a : e->args) {
+        std::shared_ptr<Expr> n = extractDomainGuards(a, guards);
+        if (n != a)
+            changed = true;
+        args.push_back(n);
+    }
+    if (!changed)
+        return e;
+    std::shared_ptr<Expr> out = makeExpr(e->kind, std::move(args));
+    out->number = e->number;
+    out->var = e->var;
+    out->paramName = e->paramName;
+    return out;
+}
+
 // Rewrite an equality with a top-level denominator into F(x,y) = 0 while
 // retaining every original denominator as a domain constraint.  Clearing
 // lets the curve renderer work through a box that contains a pole, where the
@@ -2224,38 +2787,60 @@ Relation clearEqualityDenominators(const Relation &rel) {
         return rel;
     if (exprUsesGcd(rel.root.get()))
         return rel;
-    if (!containsDivision(rel.root.get()))
-        return rel;
-    RationalExpr l, r;
-    if (!toRational(rel.root->args[0], l) ||
-        !toRational(rel.root->args[1], r))
-        return rel;
-    std::shared_ptr<Expr> left = mulRationalPart(l.num, r.den);
-    std::shared_ptr<Expr> right = mulRationalPart(r.num, l.den);
-    if (!left || !right)
+    std::vector<std::shared_ptr<Expr>> guards;
+    std::shared_ptr<Expr> guarded = rel.root;
+    if (rel.root->args.size() == 2) {
+        auto gl = extractDomainGuards(rel.root->args[0], guards);
+        auto gr = extractDomainGuards(rel.root->args[1], guards);
+        if (gl != rel.root->args[0] || gr != rel.root->args[1])
+            guarded = makeExpr(NodeKind::Eq, {gl, gr});
+    }
+    const bool hasDivision = containsDivision(guarded.get());
+    if (!hasDivision && guards.empty())
         return rel;
     Relation out;
-    std::shared_ptr<Expr> reduced;
-    if (cancelEqualAdditiveTerms(left, right, reduced))
-        // Moving the equation to F=0 lets interval evaluation see the
-        // cancellation, e.g. y = y + x becomes -x = 0 instead of two
-        // overlapping intervals.
-        out.root = makeExpr(NodeKind::Eq, {reduced, makeNumber(0.0)});
-    else
-        out.root = makeExpr(NodeKind::Eq, {left, right});
-    // Collect denominators from the original tree, before rational
-    // multiplication introduces/duplicates factors.  A constant nonzero
-    // denominator (the common case for 1) carries no useful constraint.
-    std::vector<std::shared_ptr<Expr>> dens;
-    collectDenominators(rel.root.get(), dens);
-    for (const auto &den : dens) {
-        if (!den)
-            continue;
-        if (den->kind == NodeKind::Number && den->number != 0.0)
-            continue;
-        out.domainPredicates.push_back(makeExpr(
-            NodeKind::Ne, {den, makeNumber(0.0)}));
+    out.originalRoot = rel.root;
+    if (!hasDivision) {
+        out.root = guarded;
+    } else {
+        RationalExpr l, r;
+        std::shared_ptr<Expr> left, right;
+        if (toRational(guarded->args[0], l) &&
+            toRational(guarded->args[1], r)) {
+            left = mulRationalPart(l.num, r.den);
+            right = mulRationalPart(r.num, l.den);
+        }
+        if (left && right) {
+            std::shared_ptr<Expr> reduced;
+            if (cancelEqualAdditiveTerms(left, right, reduced))
+                // Moving the equation to F=0 lets interval evaluation see the
+                // cancellation, e.g. y = y + x becomes -x = 0 instead of two
+                // overlapping intervals.
+                out.root = makeExpr(NodeKind::Eq, {reduced, makeNumber(0.0)});
+            else
+                out.root = makeExpr(NodeKind::Eq, {left, right});
+        } else {
+            out.root = guarded;
+        }
+        // Collect denominators from the original tree, before rational
+        // multiplication introduces/duplicates factors.  A constant nonzero
+        // denominator (the common case for 1) carries no useful constraint.
+        std::vector<std::shared_ptr<Expr>> dens;
+        collectDenominators(guarded.get(), dens);
+        for (const auto &den : dens) {
+            if (!den)
+                continue;
+            if (den->kind == NodeKind::Number && den->number != 0.0)
+                continue;
+            out.domainPredicates.push_back(makeExpr(
+                NodeKind::Ne, {den, makeNumber(0.0)}));
+        }
     }
+    for (const auto &g : guards)
+        if (g)
+            out.domainPredicates.push_back(g);
+    for (const auto &p : rel.domainPredicates)
+        out.domainPredicates.push_back(p);
     return out;
 }
 
@@ -2647,130 +3232,6 @@ bool renderCore(const Relation &relIn, const RenderOptions &opts, RenderResult &
     if (extractParametricCurve(rel, parametric)) {
         ParametricRenderer renderer(parametric, opts);
         renderer.run(out, nullptr, nullptr);
-        return true;
-    }
-    // Large one-shot renders (export / gqcli render) are split into
-    // pixel-aligned tiles, each the quadtree node at depth `splitDepth`, so a
-    // tile classifies exactly like the single-thread quadtree would.  The
-    // old 4-way split capped scaling at four threads; this uses up to 64
-    // tiles (a 3-level split), bounded by the core count.  Small/odd images
-    // and single-core machines stay on the single-thread path.
-    const unsigned hwThreads = std::thread::hardware_concurrency();
-    const long long pixels = 1LL * opts.width * opts.height;
-    const bool forceSingle = std::getenv("GQ_SINGLE_THREAD") != nullptr;
-    int splitDepth = 0;
-    if (!forceSingle && hwThreads >= 2 && pixels >= 120LL * 120LL) {
-        const int want = int(hwThreads < 64 ? hwThreads : 64);
-        while (splitDepth < 3) {
-            const int next = splitDepth + 1;
-            const int side = 1 << next;
-            if ((opts.width % side) != 0 || (opts.height % side) != 0)
-                break;
-            if ((side * side) >= want)
-                break;
-            splitDepth = next;
-        }
-    }
-    if (splitDepth > 0) {
-        const int side = 1 << splitDepth;
-        const int tiles = side * side;
-        const int tw = opts.width / side;
-        const int th = opts.height / side;
-        struct Part {
-            int col0 = 0;
-            int row0 = 0;
-            RenderResult res;
-        };
-        const auto t0 = Clock::now();
-        const double twx = (opts.xmax - opts.xmin) / side;
-        const double twy = (opts.ymax - opts.ymin) / side;
-        std::vector<std::future<Part>> futures;
-        futures.reserve(std::size_t(tiles));
-        for (int ty = 0; ty < side; ++ty) {
-            for (int tx = 0; tx < side; ++tx) {
-                RenderOptions sub = opts;
-                // Every tile shares one absolute deadline: a per-tile timeout
-                // would let the wall clock run to tiles x budget and leave
-                // seams where tiles stop at different depths.
-                if (sub.deadline.time_since_epoch().count() == 0 &&
-                    opts.timeout_ms >= 0)
-                    sub.deadline = t0 + std::chrono::milliseconds(opts.timeout_ms);
-                sub.xmin = opts.xmin + tx * twx;
-                sub.xmax = sub.xmin + twx;
-                // ty = 0 is the bottom tile (ymin..), matching the quadtree
-                // order, so its image rows are the last `th` rows.
-                sub.ymin = opts.ymin + ty * twy;
-                sub.ymax = sub.ymin + twy;
-                sub.width = tw;
-                sub.height = th;
-                const int col0 = tx * tw;
-                const int row0 = (side - 1 - ty) * th;
-                futures.push_back(std::async(std::launch::async,
-                    [&rel, sub, col0, row0, splitDepth] {
-                Part part;
-                part.col0 = col0;
-                part.row0 = row0;
-                Renderer renderer(rel, sub, splitDepth);
-                renderer.run(part.res);
-                return part;
-                }));
-            }
-        }
-        out = RenderResult{};
-        out.width = opts.width;
-        out.height = opts.height;
-        out.rgba.assign(std::size_t(opts.width) * std::size_t(opts.height) * 4, 0);
-        if (opts.keep_state)
-            out.state.assign(std::size_t(opts.width) * std::size_t(opts.height), 0);
-        bool allComplete = true;
-        for (auto &f : futures) {
-            Part part = f.get();
-            if (!part.res.complete)
-                allComplete = false;
-            out.pixels_true += part.res.pixels_true;
-            out.pixels_uncertain += part.res.pixels_uncertain;
-            out.pixels_complete += part.res.pixels_complete;
-            out.eval_count += part.res.eval_count;
-            out.timed_out = out.timed_out || part.res.timed_out;
-            if (part.res.stop_reason == StopReason::Timeout)
-                out.stop_reason = StopReason::Timeout;
-            else if (part.res.stop_reason == StopReason::Cancelled &&
-                     out.stop_reason != StopReason::Timeout)
-                out.stop_reason = StopReason::Cancelled;
-            else if (part.res.stop_reason == StopReason::DepthCap &&
-                     out.stop_reason != StopReason::Timeout)
-                out.stop_reason = StopReason::DepthCap;
-            else if (part.res.stop_reason == StopReason::LeafLimit &&
-                     out.stop_reason == StopReason::Unknown)
-                out.stop_reason = StopReason::LeafLimit;
-            if (part.res.max_depth_reached > out.max_depth_reached)
-                out.max_depth_reached = part.res.max_depth_reached;
-            const std::size_t pixelBytes = 4;
-            const int cellW = part.res.width;
-            for (int y = 0; y < part.res.height; ++y) {
-                unsigned char *dst = out.rgba.data() +
-                    (std::size_t(part.row0) + std::size_t(y)) * std::size_t(opts.width) * pixelBytes +
-                    std::size_t(part.col0) * pixelBytes;
-                const unsigned char *src = part.res.rgba.data() +
-                    std::size_t(y) * std::size_t(cellW) * pixelBytes;
-                std::memcpy(dst, src, std::size_t(cellW) * pixelBytes);
-                if (!out.state.empty()) {
-                unsigned char *sdst = out.state.data() +
-                    (std::size_t(part.row0) + std::size_t(y)) * std::size_t(opts.width) +
-                    std::size_t(part.col0);
-                const unsigned char *ssrc = part.res.state.data() +
-                    std::size_t(y) * std::size_t(cellW);
-                std::memcpy(sdst, ssrc, std::size_t(cellW));
-                }
-            }
-        }
-        if (out.stop_reason == StopReason::Unknown)
-            out.stop_reason = StopReason::FrontierExhausted;
-        out.complete = allComplete && out.pixels_uncertain == 0 &&
-                       !out.timed_out &&
-                       out.stop_reason != StopReason::Cancelled;
-        out.time_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        out.type = relationTypeName(rel);
         return true;
     }
     Renderer renderer(rel, opts);

@@ -128,6 +128,9 @@ Build options:
   *Remove*, *Visible*, and the *Expression* box with *Apply* edit the selected
   row.  A relation may contain several tab-separated constraints and
   relation-local parameter definitions.
+  **Relations > Style...** sets the selected relation's stroke width (1–8 px),
+  dash and opacity; the style is stored in `.gqjson` and applies to the preview
+  and the export.
 - **View range** — type a box or drag on the canvas; the wheel zooms about the
   pointer, and *Reset view* returns to the example's own box.  In Polar View
   the same panel becomes *Polar range (r, θ°)* and shows the effective
@@ -140,7 +143,7 @@ Build options:
   timeout`); *High* and *Complete* have no time budget and run until the
   target is reached or the view changes.
 - **File menu** — open/save `.gqjson`, import and export `.gqs`, export PNG,
-  print, and the bundled examples.
+  copy the image to the clipboard, print, and the bundled examples.
 - **Shortcuts** — `Ctrl+N/O/S/E/P` for new/open/save/export/print, `+`/`-` to
   zoom.
 
@@ -165,6 +168,9 @@ redirected.  A headless export never shows a window:
 | `--export-depth` | quadtree depth limit, 4–28 (default 16) |
 | `--export-aa` | supersampling level 1–4 (default 2) |
 | `--export-timeout MS` | wall-clock budget for the export (default 300000) |
+| `--export-transparent` | leave the background, grid, axes and ticks transparent (RGBA PNG) |
+| `--export-batch FILE` | export one PNG per line `name x0 x1 y0 y1` of FILE (see below) |
+| `--export-dir DIR` | output directory for `--export-batch` (default: current directory) |
 | `--export-report PATH` | write the one-line result summary to a file |
 | `--save-gqs PATH` | write the loaded document as a classic `.gqs` file and exit |
 | `--print-view` | print the document's view box and exit |
@@ -182,6 +188,21 @@ A failed export writes `error <reason>: <detail>` instead of a `png ...` line
 stderr, exits non-zero and leaves no PNG behind; a previous PNG at the target
 path is never damaged by a failed export (the image is written to a
 temporary path and renamed into place).
+
+Batch export renders one PNG per viewport in a list (one per line,
+`name x0 x1 y0 y1`; blank lines and `#` comments are skipped), writing each
+to `--export-dir` (created if missing) and one report line per view; a bad
+line is reported, the good views still land and the run exits non-zero:
+
+```
+full  -2 2 -2 2
+zoom  -1 1 -1 1
+```
+
+```bash
+GrafeqReborn.exe graph.gqjson --export-batch views.txt --export-dir frames \
+    --width 800 --height 600 --export-transparent
+```
 
 `gqcli.exe` is the smaller front end:
 
@@ -417,6 +438,8 @@ ctest --test-dir build --output-on-failure
 
 - **关系列表** —— 每行一条关系及其颜色；*Add* / *Remove* / *Visible* 与 *Expression* +
   *Apply* 编辑选中项。一条关系里可以用制表符分隔多个约束，也可以写关系内参数定义。
+  **Relations > Style...** 设置选中关系的线宽（1–8 像素）、虚线和不透明度，
+  样式保存在 `.gqjson` 中，预览和导出都会应用。
 - **视图范围** —— 直接输入数值或在画布上拖拽；滚轮以指针为中心缩放，
   *Reset view* 回到示例自带的视图。切到极坐标视图后，同一个面板会变为
   *Polar range (r, θ°)*，显示当前生效的 `r` 与 `theta` 范围；
@@ -426,7 +449,7 @@ ctest --test-dir build --output-on-failure
 - **质量** —— 实时渲染的已判定面积目标。*Draft* 与 *Normal* 保留 4 秒交互预算
   （超时后状态栏显示 `stopped: timeout`）；*High* 与 *Complete* 不设时间上限，
   一直算到达到目标或视图被改变。
-- **文件菜单** —— 打开/保存 `.gqjson`、导入导出 `.gqs`、导出 PNG、打印、加载内置示例。
+- **文件菜单** —— 打开/保存 `.gqjson`、导入导出 `.gqs`、导出 PNG、复制图像到剪贴板、打印、加载内置示例。
 - **快捷键** —— `Ctrl+N/O/S/E/P` 新建/打开/保存/导出/打印，`+` / `-` 缩放。
 
 ### 命令行
@@ -449,6 +472,9 @@ ctest --test-dir build --output-on-failure
 | `--export-depth` | 四叉树深度上限，4–28（默认 16） |
 | `--export-aa` | 超采样倍数 1–4（默认 2） |
 | `--export-timeout MS` | 导出的墙钟预算（默认 300000） |
+| `--export-transparent` | 背景、网格、坐标轴和刻度保持透明（RGBA PNG） |
+| `--export-batch FILE` | 按 FILE 的每行 `name x0 x1 y0 y1` 各导出一张 PNG |
+| `--export-dir DIR` | `--export-batch` 的输出目录（默认当前目录） |
 | `--export-report PATH` | 把一行结果摘要写进文件 |
 | `--save-gqs PATH` | 把当前文档按经典 `.gqs` 写出并退出 |
 | `--print-view` | 打印文档视图并退出 |

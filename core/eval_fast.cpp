@@ -13,6 +13,7 @@
 // f(B) subset f(c) + f'(B)*(B - c) on top of the plain interval enclosure,
 // taking the intersection of the two.
 #include "gq.hpp"
+#include <cstdlib>
 
 #include <algorithm>
 #include <cmath>
@@ -809,5 +810,6 @@ bool evalStraddlesFast(const Expr &e, const Box &box) {
     }
     return true;
 }
+
 
 } // namespace gq

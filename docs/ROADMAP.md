@@ -72,13 +72,52 @@ eleven end-to-end checks, see README):
    `tools/check_png_meta.py` (CTest `check_png_meta`) verifies the chunk
    order, every CRC and the tag values.
 
-Still open (not addressed in this round): **P1-6** whole-frame re-render on
-every edit, **P2-1** splitting
-`native/main.cpp`, **P2-2** unifying the three render front-ends, **P2-4**
-structured diagnostics in the GUI (the code name now reaches every
-export/print dialog, but the reports are still sentences, not a diagnostic
-record), and the **P3** product items
-(per-relation styling, animation).  The numeric
+Status after the 2026-12-27 fix round (all CTest 21/21 green):
+
+- **P1-3** the frontier is now a work queue (arbitrary thread counts, no
+  2/4/8 tile alignment), and `test_parallel` checks that the parallel
+  verdicts equal the serial ones for odd image sizes.
+- **P2-5 / P3-4 / P3-6** unchanged and green.
+- **P3-7** palette follows the Windows high-contrast theme and repaints on
+  `WM_SETTINGCHANGE` / `WM_THEMECHANGED` / `WM_SYSCOLORCHANGE`.
+- **P3-1** the status strip shows pointer coordinates plus each relation's
+  verdict at that pixel (`true` / `false` / uncertain, `~` while the layer
+  is not final).
+- **P3-3 (partly)** export dialog gained a transparent-background (RGBA)
+  checkbox, the CLI gained `--export-transparent`, and the File menu gained
+  Copy image (Ctrl+Shift+C, 32-bit DIB to the clipboard).
+- **.gqs** export/import now round-trips polar scope and display toggles
+  through an ignorable extension record, clamps out-of-range bounds instead
+  of refusing the save, tokenises `joinConjuncts`, and warns before saving
+  when state is dropped.  JSON/`.gqs` reads are capped at 64 MiB and
+  `readFileUtf8` reports the real I/O error instead of an empty file.
+- **P0-6 / P1-1 / P2-3** etc. from the 2026-12-26 round remain fixed.
+
+Status after the 2026-12-29 round (all CTest 23/23 green):
+
+- **P2-1** `native/main.cpp` is split: `app_state.h/.cpp` (shared state and
+  document-free helpers), `render_jobs.cpp` (render queue, worker loops,
+  progressive callbacks, `handleRenderOutput`), `documents.cpp`
+  (open/save, `.gqs` import/export, view and relation commands),
+  `dialogs.cpp` (modal dialogs, export/copy/print) and `main_window.cpp`
+  (controls, menus, window procedure); `main.cpp` keeps only DPI setup and
+  the entry point with the headless CLI.
+- **A-class defects** fixed: the opaque export blends measured coverage and
+  relation opacity onto the background (AA is no longer lost) and forces the
+  GDI background pass opaque; the preview hides undecided pixels by the
+  verdict mask instead of by paint weight, so a styled relation's opacity
+  no longer hides it; the status readout uses the renderer's verdict mask
+  (new `gq_render_progressive_state_seeded`), so a proven curve edge with
+  partial coverage is not reported as uncertain; the leaf cache is cleared
+  on open/load and on a binding-mode toggle; Copy image renders on a worker
+  thread and only touches the clipboard on the UI thread.
+
+Still open (not addressed in this round): **P2-2** unifying the three render
+front-ends, **P2-4** structured diagnostics in the GUI (the code name now
+reaches every export/print dialog, but the reports are still sentences, not
+a diagnostic record), and the **P3** product items
+(per-relation styling is partly done: line width, dash and opacity; fill vs
+outline separation and animation remain; batch export is done).  The numeric
 gaps (gamma/root edge cases beyond the four fixed here, precision escalation
 for ill-conditioned boxes) remain as described below.  `gcd` over real
 intervals is now sound and sharp on the primitive rays (`core/rays.cpp`);
@@ -512,6 +551,19 @@ box only translates/scales — a decided leaf stays decided under a superset box
 `True`/`False` verdicts that came from an inclusion proof. Effort **L**, high payoff for
 interactive use.
 
+Status (2026-12-28): **done**.  `core/render.cpp` now seeds the frontier with the
+previous frame's leaves when the new view lies inside the previous one
+(`RenderOptions::previous_leaves` / `previous_view`, `RenderResult::leaves`),
+clipping each leaf to the new view and widening pixel-sized pending leaves
+to their output pixel; leaves that already have a `True`/`False` verdict skip
+the evaluator.  The complete (target 100 %) and antialiased paths ignore the
+seed, so export precision is unchanged.  The C ABI exposes it as
+`gq_render_progressive_seeded`, the GUI keeps a bounded per-expression leaf
+cache (published on the UI thread from final frames, 64 expressions, 64k
+leaves per frame) and seeds every render whose view is contained in a cached
+one; `test_seed` checks fewer evaluations, no false `True`, complete-path
+equality, outside-view fallback and the C API round trip.
+
 ---
 
 ## P2 architecture / maintainability
@@ -622,12 +674,29 @@ plotting tool expect line width, dash pattern, opacity, and separate fill vs out
 inequalities. The compositor already blends by alpha (`graph_canvas.cpp:461-473`), so the
 work is in the UI and the document format. Effort **M**.
 
+Status (2026-12-28): **partly done**.  `RelationItem` / `Layer` carry `lineWidth`
+(1..8 px), `dashed` and `opacity` (0..100 %); the compositor dilates the verdict
+mask for a wider stroke, blanks a screen-space dash pattern and scales the alpha
+for opacity, so the preview and the export both honour the style.  The values
+travel in `.gqjson` (`lineWidth`, `dashed`, `opacity`; absent keys keep the
+classic 1 px solid look), the Relation menu's *Style...* dialog edits the
+selected relation, and `tools/check_json.py` checks the round trip.  Separate
+fill vs outline for inequalities is still open.
+
 ### P3-3 — export options users will ask for (S/M)
 
 DPI and physical size (`pHYs`), transparent background, "include undecided overlay" (only
 meaningful once P0-1 splits the channels), copy-to-clipboard, and batch export over a list
 of viewports (useful for animation frames). Effort **S** for the first three, **M** for the
 batch.
+
+Status (2026-12-28): **mostly done**.  `pHYs` DPI, the transparent-background
+export (`--export-transparent`, RGBA PNG), the "Copy image" command and batch
+export are in.  Batch export is the headless `--export-batch FILE` flag: one
+line per viewport (`name x0 x1 y0 y1`), each written to `--export-dir` with a
+line in the report; a bad line is reported and exits non-zero while the good
+views still land (`tools/check_export_errors.py` covers it).  The optional
+"include undecided overlay" toggle is still open.
 
 ### P3-4 — provenance in every exported artefact (S)
 

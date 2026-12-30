@@ -54,7 +54,10 @@ public:
 private:
     const std::string &text_;
     std::size_t pos_ = 0;
+    int depth_ = 0;
     std::string error_;
+
+    static constexpr int kMaxDepth = 128;
 
     void skip() {
         while (pos_ < text_.size() &&
@@ -73,10 +76,14 @@ private:
         if (pos_ >= text_.size())
             return fail("unexpected end of JSON");
         const char c = text_[pos_];
-        if (c == '{')
-            return object(out);
-        if (c == '[')
-            return array(out);
+        if (c == '{' || c == '[') {
+            if (depth_ >= kMaxDepth)
+                return fail("nesting too deep");
+            ++depth_;
+            const bool ok = (c == '{') ? object(out) : array(out);
+            --depth_;
+            return ok;
+        }
         if (c == '"') {
             out = Value{};
             out.type = Value::String;
@@ -142,21 +149,51 @@ private:
                     if (pos_ + 4 > text_.size())
                         return fail("truncated unicode escape");
                     unsigned code = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        const char h = text_[pos_++];
-                        code <<= 4;
-                        if (h >= '0' && h <= '9') code |= unsigned(h - '0');
-                        else if (h >= 'a' && h <= 'f') code |= unsigned(h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F') code |= unsigned(h - 'A' + 10);
-                        else return fail("bad unicode escape");
+                    auto readHex4 = [&](unsigned &value) {
+                        if (pos_ + 4 > text_.size())
+                            return false;
+                        value = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = text_[pos_++];
+                            value <<= 4;
+                            if (h >= '0' && h <= '9') value |= unsigned(h - '0');
+                            else if (h >= 'a' && h <= 'f') value |= unsigned(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') value |= unsigned(h - 'A' + 10);
+                            else return false;
+                        }
+                        return true;
+                    };
+                    if (!readHex4(code))
+                        return fail("bad unicode escape");
+                    if (code >= 0xD800 && code <= 0xDBFF) {
+                        if (pos_ + 6 > text_.size() || text_[pos_] != '\\' ||
+                            text_[pos_ + 1] != 'u')
+                            return fail("unpaired high surrogate");
+                        pos_ += 2;
+                        unsigned low = 0;
+                        if (!readHex4(low))
+                            return fail("bad unicode escape");
+                        if (low < 0xDC00 || low > 0xDFFF)
+                            return fail("unpaired high surrogate");
+                        code = 0x10000 + ((code - 0xD800) << 10) +
+                               (low - 0xDC00);
+                    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                        return fail("unpaired low surrogate");
                     }
+                    if (code == 0)
+                        return fail("NUL character in string");
                     if (code < 0x80) {
                         out.push_back(char(code));
                     } else if (code < 0x800) {
                         out.push_back(char(0xC0 | (code >> 6)));
                         out.push_back(char(0x80 | (code & 0x3F)));
-                    } else {
+                    } else if (code < 0x10000) {
                         out.push_back(char(0xE0 | (code >> 12)));
+                        out.push_back(char(0x80 | ((code >> 6) & 0x3F)));
+                        out.push_back(char(0x80 | (code & 0x3F)));
+                    } else {
+                        out.push_back(char(0xF0 | (code >> 18)));
+                        out.push_back(char(0x80 | ((code >> 12) & 0x3F)));
                         out.push_back(char(0x80 | ((code >> 6) & 0x3F)));
                         out.push_back(char(0x80 | (code & 0x3F)));
                     }
@@ -166,6 +203,8 @@ private:
                     return fail("unknown escape");
                 }
             } else {
+                if (c == 0)
+                    return fail("NUL character in string");
                 out.push_back(char(c));
             }
         }

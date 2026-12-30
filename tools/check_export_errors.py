@@ -120,5 +120,38 @@ with tempfile.TemporaryDirectory() as td:
     check(good.exists() and good.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n",
           "a failed export leaves the previous PNG intact")
 
+    # Batch export (P3-3): one line per viewport, `name x0 x1 y0 y1`; a bad
+    # line is reported and the run exits non-zero while the good ones land.
+    batch_list = Path(td) / "views.txt"
+    batch_list.write_text("full -2 2 -2 2\nzoom -1 1 -1 1\n", encoding="utf8")
+    batch_dir = Path(td) / "batch"
+    batch_report = Path(td) / "batch.txt"
+    r = subprocess.run(
+        [GUI, "--open", str(Path(td) / "d.gqjson"),
+         "--export-batch", str(batch_list), "--export-dir", str(batch_dir),
+         "--export-report", str(batch_report), "--width", "64",
+         "--height", "48", "--export-timeout", "4000"],
+        capture_output=True, text=True, cwd=td, timeout=120)
+    check(r.returncode == 0, "a clean batch list exits zero")
+    check((batch_dir / "full.png").exists() and (batch_dir / "zoom.png").exists(),
+          "batch export writes one PNG per view")
+    text = report_text(batch_report)
+    check(text.count("stop=") == 2, "the batch report has one line per view")
+    bad_list = Path(td) / "badviews.txt"
+    bad_list.write_text("good 0 1 0 1\nbad 1 0 0 1\n", encoding="utf8")
+    bad_dir = Path(td) / "badbatch"
+    bad_report = Path(td) / "badbatch.txt"
+    r = subprocess.run(
+        [GUI, "--open", str(Path(td) / "d.gqjson"),
+         "--export-batch", str(bad_list), "--export-dir", str(bad_dir),
+         "--export-report", str(bad_report), "--width", "64",
+         "--height", "48"],
+        capture_output=True, text=True, cwd=td, timeout=120)
+    check(r.returncode != 0, "a bad batch line exits non-zero")
+    check("bad line" in report_text(bad_report),
+          "the batch report names the bad line")
+    check((bad_dir / "good.png").exists(),
+          "the good views of a bad batch still land")
+
 print("%d checks passed, %d failed" % (passed, failed))
 sys.exit(0 if failed == 0 else 1)

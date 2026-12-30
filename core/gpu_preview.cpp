@@ -240,10 +240,13 @@ RWStructuredBuffer<uint> gqMask : register(u0);
 float gq_cot(float a) { return cos(a) / sin(a); }
 float gq_sec(float a) { return 1.0f / cos(a); }
 float gq_csc(float a) { return 1.0f / sin(a); }
-float gq_sinq(float a) { float s = sin(a), c = cos(a); return s / max(abs(s), abs(c)); }
-float gq_cosq(float a) { float s = sin(a), c = cos(a); return c / max(abs(s), abs(c)); }
-float gq_sind(float a) { float s = sin(a), c = cos(a); return s / (abs(s) + abs(c)); }
-float gq_cosd(float a) { float s = sin(a), c = cos(a); return c / (abs(s) + abs(c)); }
+// Square (q) trigonometric functions have period 8 and are a trapezoid:
+// the triangle wave of amplitude 2 clipped to [-1,1].  Diamond (d) ones have
+// period 4 and are the triangle wave itself.
+float gq_sinq(float a) { float s = clamp(sin(0.7853981633974483f * a), -1.0f, 1.0f); return clamp(1.2732395447351627f * asin(s), -1.0f, 1.0f); }
+float gq_cosq(float a) { float c = clamp(cos(0.7853981633974483f * a), -1.0f, 1.0f); return clamp(1.2732395447351627f * asin(c), -1.0f, 1.0f); }
+float gq_sind(float a) { float s = clamp(sin(1.5707963267948966f * a), -1.0f, 1.0f); return 0.6366197723675814f * asin(s); }
+float gq_cosd(float a) { float c = clamp(cos(1.5707963267948966f * a), -1.0f, 1.0f); return 0.6366197723675814f * asin(c); }
 float gq_asinh(float a) { return log(a + sqrt(a * a + 1.0f)); }
 float gq_acosh(float a) { return log(a + sqrt(max(a * a - 1.0f, 0.0f))); }
 float gq_atanh(float a) { return 0.5f * log((1.0f + a) / (1.0f - a)); }

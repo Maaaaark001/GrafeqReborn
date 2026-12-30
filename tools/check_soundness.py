@@ -272,6 +272,20 @@ def main():
         check(same == len(relations),
               'fast interval path agrees with Arb on %d relations' % same)
 
+        # 12. A conjunction whose equality conjunct has discontinuous
+        #     arguments (mod/floor) must not report the curve as proven false
+        #     when the leaf samples miss: the pixel stays uncertain, or the
+        #     branch is proven.  It used to come back complete=true, true=0.
+        p = run(['render',
+                 '(1+99floor(mod(floor(y)2^|x|,2)))(mod(x,1)-1/2)^2'
+                 '+(mod(y,1)-1/2)^2=0.15 && floor(-lgy)<x<0<2<y',
+                 str(Path(td) / 'mod_conj.png'),
+                 '-7', '0', '80', '82', '128', '128', '6000'])
+        m = re.search(r'true=(\d+) uncertain=(\d+) complete=(\d)', p.stdout)
+        check(p.returncode == 0 and bool(m) and
+              (int(m.group(3)) == 0 or int(m.group(1)) > 0),
+              'discontinuous equality conjunction is not reported as proven false')
+
     print('%d/%d soundness checks passed' % (passed, total))
     return 0 if passed == total else 1
 

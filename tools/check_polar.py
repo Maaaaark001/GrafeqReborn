@@ -44,7 +44,17 @@ def is_color(img, x: int, y: int, color: tuple[int, int, int]) -> bool:
     if x < 0 or y < 0 or x >= width or y >= height:
         return False
     row = rows[y]
-    return (row[x * 3], row[x * 3 + 1], row[x * 3 + 2]) == color
+    r, g, b = row[x * 3], row[x * 3 + 1], row[x * 3 + 2]
+    if (r, g, b) == color:
+        return True
+    # An opaque export blends partial coverage with the white background, so
+    # a pixel counts as ink when it lies on that blend line and carries at
+    # least a quarter of the relation colour.
+    cover = max((255 - c) / max(1, 255 - tc)
+                for c, tc in zip((r, g, b), color) if tc < 255)
+    on_line = all(abs((255 - c) - cover * (255 - tc)) <= 10
+                  for c, tc in zip((r, g, b), color))
+    return on_line and cover >= 0.25
 
 
 def main() -> int:

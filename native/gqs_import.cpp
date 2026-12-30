@@ -63,13 +63,20 @@ bool decodeFixed12(const std::string &data, std::size_t offset, double *value) {
         return false;
     const auto *p = reinterpret_cast<const unsigned char *>(data.data() + offset);
     const bool negative = (p[0] & 0x40) != 0;
-    // The exponent is a four-bit two's-complement value in the low nibble of
-    // p[3] (for example 0x0E is -2 and 0x0B is -5).  The 0x20 bit of p[0]
-    // mirrors the negative-exponent flag.  Treating p[3] as a signed byte
-    // turned values below 1/64 into huge numbers and made views such as
-    // Decimal Factorials and Binary Rationals open at the wrong scale.
-    const int rawExponent = static_cast<int>(p[3] & 0x0f);
-    const int exponent = (rawExponent & 0x08) ? rawExponent - 16 : rawExponent;
+    // The 0x20 bit of p[0] marks a negative exponent; in that case p[3] holds
+    // a four-bit two's-complement value in its low nibble (0x0E -> -2,
+    // 0x0B -> -5).  Otherwise p[3] is the full unsigned exponent byte, which
+    // covers the large view ranges in the JT and Happy enumerations
+    // (0x13 -> 485546..485551, 0x18 -> 13299369..13299375).  Treating p[3] as
+    // a signed byte in every case turned values below 1/64 into huge numbers.
+    const bool negativeExponent = (p[0] & 0x20) != 0;
+    int exponent;
+    if (negativeExponent) {
+        const int rawExponent = static_cast<int>(p[3] & 0x0f);
+        exponent = (rawExponent & 0x08) ? rawExponent - 16 : rawExponent;
+    } else {
+        exponent = static_cast<int>(p[3]);
+    }
     std::uint64_t mantissa = 0;
     for (int i = 4; i < 12; ++i)
         mantissa = (mantissa << 8) | p[i];
@@ -87,7 +94,7 @@ bool decodeRange24(const std::string &data, double *lo, double *hi) {
     return data.size() == 24 &&
            decodeFixed12(data, 0, lo) &&
            decodeFixed12(data, 12, hi) &&
-           *lo < *hi;
+           *lo != *hi;
 }
 
 void parseView(const std::string &payload, GqsView *view) {
@@ -105,6 +112,10 @@ void parseView(const std::string &payload, GqsView *view) {
         }
         if (l1.tag == 11 && l1.type == 3 && !l1.data.empty())
             view->blendColors = l1.data[0] != 0;
+        if (l1.tag == 15 && l1.type == 5) {
+            view->extraJson = l1.data;
+            continue;
+        }
         if (l1.tag != 1 || l1.type != 2)
             continue;
         const std::vector<Tlv> fields = parseRecords(l1.data, true);
@@ -137,6 +148,16 @@ std::vector<GqsRelation> importGqsFile(const std::string &path, std::string *err
                                        GqsView *view) {
     const std::filesystem::path fsPath(
         std::u8string(reinterpret_cast<const char8_t *>(path.data()), path.size()));
+    // A corrupt or hostile file must not be slurped whole: refuse anything
+    // past a sane ceiling before allocating the byte buffer.
+    constexpr std::uintmax_t kMaxGqsBytes = 64u * 1024u * 1024u;
+    std::error_code sizeError;
+    const std::uintmax_t fileSize = std::filesystem::file_size(fsPath, sizeError);
+    if (!sizeError && fileSize > kMaxGqsBytes) {
+        if (error)
+            *error = "GrafEq graph file is too large (limit 64 MiB)";
+        return {};
+    }
     std::ifstream f(fsPath, std::ios::binary);
     if (!f) {
         if (error)

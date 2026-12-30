@@ -190,11 +190,19 @@ static int renderProgressiveCommon(const char *relation,
                           int width, int height, int timeout_ms,
                           double target_percent,
                           GqProgressCallback callback, void *user,
+                          GqProgressStateCallback state_callback,
                           GqCancelCallback cancel_cb, void *cancel_user,
                           unsigned char *rgba_out, int rgba_size,
                           char *errbuf, int errbuf_size,
                           char *typebuf, int typebuf_size,
-                          GqStats *stats) {
+                          GqStats *stats,
+                          const GqPrevLeaf *prev_leaves = nullptr,
+                          int prev_count = 0,
+                          double prev_xmin = 0.0, double prev_xmax = 0.0,
+                          double prev_ymin = 0.0, double prev_ymax = 0.0,
+                          GqPrevLeaf *out_leaves = nullptr,
+                          int out_capacity = 0,
+                          int *out_count = nullptr) {
     gLastError = GQ_OK;
     if (errbuf && errbuf_size > 0)
         errbuf[0] = '\0';
@@ -220,6 +228,24 @@ static int renderProgressiveCommon(const char *relation,
     opts.height = height;
     opts.timeout_ms = timeout_ms;
     opts.max_depth = 16;
+    std::vector<gq::PrevLeaf> prev;
+    if (prev_leaves && prev_count > 0) {
+        prev.reserve(size_t(prev_count));
+        for (int i = 0; i < prev_count; ++i) {
+            const GqPrevLeaf &p = prev_leaves[i];
+            prev.push_back(gq::PrevLeaf{
+                gq::Box{p.x0, p.x1, p.y0, p.y1},
+                static_cast<unsigned char>(p.verdict & 0xff)});
+        }
+        opts.previous_leaves = &prev;
+        opts.previous_view =
+            gq::Box{prev_xmin, prev_xmax, prev_ymin, prev_ymax};
+    }
+    opts.keep_leaves = out_leaves != nullptr && out_capacity > 0;
+    // A state-aware caller needs the verdict mask, not only the paint
+    // weights in rgba, on every frame.
+    if (state_callback)
+        opts.keep_state = true;
     if (cancel_cb) {
         opts.cancelled = [cancel_cb, cancel_user]() {
             return cancel_cb(cancel_user) != 0;
@@ -232,12 +258,14 @@ static int renderProgressiveCommon(const char *relation,
     }
     struct CallbackCtx {
         GqProgressCallback callback = nullptr;
+        GqProgressStateCallback state_callback = nullptr;
         void *user = nullptr;
         unsigned char *rgba_out = nullptr;
         int rgba_size = 0;
         GqStats *stats = nullptr;
     } ctx;
     ctx.callback = callback;
+    ctx.state_callback = state_callback;
     ctx.user = user;
     ctx.rgba_out = rgba_out;
     ctx.rgba_size = rgba_size;
@@ -261,6 +289,20 @@ static int renderProgressiveCommon(const char *relation,
         st.eval_count = res.eval_count;
         st.time_ms = res.time_ms;
         storeStats(c->stats, res);
+        if (c->state_callback) {
+            const size_t n = size_t(res.width) * size_t(res.height);
+            // A frame whose verdict mask is missing is still delivered, with
+            // every pixel marked undecided: a caller that reads the mask must
+            // not mistake an absent channel for "all false".
+            static thread_local std::vector<unsigned char> missing;
+            const unsigned char *mask = res.state.data();
+            if (res.state.size() != n) {
+                missing.assign(n, 2);
+                mask = missing.data();
+            }
+            return c->state_callback(res.rgba.data(), mask, res.width,
+                                     res.height, &st, c->user) != 0;
+        }
         if (!c->callback)
             return true;
         return c->callback(res.rgba.data(), res.width, res.height, &st, c->user) != 0;
@@ -276,6 +318,19 @@ static int renderProgressiveCommon(const char *relation,
             std::memcpy(rgba_out, res.rgba.data(), bytes);
     }
     copyText(gq::relationTypeName(rel), typebuf, typebuf_size);
+    if (out_count)
+        *out_count = int(res.leaves.size());
+    if (out_leaves && out_capacity > 0) {
+        const int n = std::min(int(res.leaves.size()), out_capacity);
+        for (int i = 0; i < n; ++i) {
+            const gq::PrevLeaf &L = res.leaves[size_t(i)];
+            out_leaves[i].x0 = L.box.x0;
+            out_leaves[i].x1 = L.box.x1;
+            out_leaves[i].y0 = L.box.y0;
+            out_leaves[i].y1 = L.box.y1;
+            out_leaves[i].verdict = L.verdict;
+        }
+    }
     storeStats(stats, res);
     return 1;
 }
@@ -348,7 +403,7 @@ int gq_render_progressive(const char *relation,
                           GqStats *stats) {
     return renderProgressiveCommon(relation, xmin, xmax, ymin, ymax,
                                    width, height, timeout_ms, target_percent,
-                                   callback, user, nullptr, nullptr,
+                                   callback, user, nullptr, nullptr, nullptr,
                                    rgba_out, rgba_size, errbuf, errbuf_size,
                                    typebuf, typebuf_size, stats);
 }
@@ -367,13 +422,70 @@ int gq_render_progressive_cancel(const char *relation,
                                  GqStats *stats) {
     return renderProgressiveCommon(relation, xmin, xmax, ymin, ymax,
                                    width, height, timeout_ms, target_percent,
-                                   callback, user, cancel_cb, cancel_user,
+                                   callback, user, nullptr, cancel_cb,
+                                   cancel_user,
                                    rgba_out, rgba_size, errbuf, errbuf_size,
                                    typebuf, typebuf_size, stats);
 }
 
 const char *gq_version(void) {
     return "GrafeqReborn core 1.0";
+}
+
+int gq_render_progressive_seeded(const char *relation,
+                                 double xmin, double xmax,
+                                 double ymin, double ymax,
+                                 int width, int height, int timeout_ms,
+                                 double target_percent,
+                                 GqProgressCallback callback, void *user,
+                                 GqCancelCallback cancel_cb,
+                                 void *cancel_user,
+                                 const GqPrevLeaf *prev_leaves, int prev_count,
+                                 double prev_xmin, double prev_xmax,
+                                 double prev_ymin, double prev_ymax,
+                                 GqPrevLeaf *out_leaves, int out_capacity,
+                                 int *out_count,
+                                 unsigned char *rgba_out, int rgba_size,
+                                 char *errbuf, int errbuf_size,
+                                 char *typebuf, int typebuf_size,
+                                 GqStats *stats) {
+    return renderProgressiveCommon(relation, xmin, xmax, ymin, ymax, width,
+                                   height, timeout_ms, target_percent, callback,
+                                   user, nullptr, cancel_cb, cancel_user,
+                                   rgba_out,
+                                   rgba_size, errbuf, errbuf_size, typebuf,
+                                   typebuf_size, stats, prev_leaves, prev_count,
+                                   prev_xmin, prev_xmax, prev_ymin, prev_ymax,
+                                   out_leaves, out_capacity, out_count);
+}
+
+int gq_render_progressive_state_seeded(const char *relation,
+                                       double xmin, double xmax,
+                                       double ymin, double ymax,
+                                       int width, int height, int timeout_ms,
+                                       double target_percent,
+                                       GqProgressStateCallback callback,
+                                       void *user,
+                                       GqCancelCallback cancel_cb,
+                                       void *cancel_user,
+                                       const GqPrevLeaf *prev_leaves,
+                                       int prev_count,
+                                       double prev_xmin, double prev_xmax,
+                                       double prev_ymin, double prev_ymax,
+                                       GqPrevLeaf *out_leaves,
+                                       int out_capacity, int *out_count,
+                                       unsigned char *rgba_out, int rgba_size,
+                                       char *errbuf, int errbuf_size,
+                                       char *typebuf, int typebuf_size,
+                                       GqStats *stats) {
+    return renderProgressiveCommon(relation, xmin, xmax, ymin, ymax, width,
+                                   height, timeout_ms, target_percent, nullptr,
+                                   user, callback, cancel_cb, cancel_user,
+                                   rgba_out, rgba_size, errbuf, errbuf_size,
+                                   typebuf, typebuf_size, stats, prev_leaves,
+                                   prev_count, prev_xmin, prev_xmax, prev_ymin,
+                                   prev_ymax, out_leaves, out_capacity,
+                                   out_count);
 }
 
 int gq_gpu_preview(const char *relation,

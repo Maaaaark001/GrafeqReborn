@@ -1231,6 +1231,36 @@ private:
             const auto &left = e->args[0];
             const auto &right = e->args[1];
 
+            // A = |A| holds exactly where A >= 0, -|A| = A where A <= 0 (and
+            // the != forms where the sign is strictly opposite).  Rendering
+            // these as equality relations sent the whole half-plane through
+            // the curve tracer, which timed out on examples such as
+            // 81-x^2-y^2=|81-x^2-y^2| and x+y=|x+y|.  At a point where A is
+            // undefined both the original and the rewritten relation are
+            // false (or unknown on a partially defined box), so the rewrite
+            // is sound for the three-valued logic as well.
+            for (int side = 0; side < 2; ++side) {
+                const auto &absSide = e->args[side];
+                const auto &other = e->args[1 - side];
+                if (absSide && absSide->kind == NodeKind::Abs &&
+                    absSide->args.size() == 1 && absSide->args[0] &&
+                    exprStructurallyEqual(*absSide->args[0], *other)) {
+                    const NodeKind op = e->kind == NodeKind::Eq
+                        ? NodeKind::Ge : NodeKind::Lt;
+                    return rewriteMultis(makeBinary(op, other, makeNumber(0.0)));
+                }
+                if (absSide && absSide->kind == NodeKind::Neg &&
+                    absSide->args.size() == 1 && absSide->args[0] &&
+                    absSide->args[0]->kind == NodeKind::Abs &&
+                    absSide->args[0]->args.size() == 1 &&
+                    absSide->args[0]->args[0] &&
+                    exprStructurallyEqual(*absSide->args[0]->args[0], *other)) {
+                    const NodeKind op = e->kind == NodeKind::Eq
+                        ? NodeKind::Le : NodeKind::Gt;
+                    return rewriteMultis(makeBinary(op, other, makeNumber(0.0)));
+                }
+            }
+
             // A negative base raised to a non-integer power is two-valued:
             // b^r = +-|b|^r.  The reference model decides the whole plane except
             // a thin band along the two mirror curves, so rewrite the
@@ -2490,6 +2520,9 @@ std::vector<std::shared_ptr<Expr>> expandSetBranches(const std::shared_ptr<Expr>
     return out;
 }
 
+// Declared here, defined with the parametric helpers below.
+std::shared_ptr<Expr> splitNegativeBasePowers(const std::shared_ptr<Expr> &root);
+
 } // namespace
 
 bool parseRelation(const std::string &source, Relation &out, ParseError &err,
@@ -2523,7 +2556,7 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err,
             combined = combined ? makeBinary(NodeKind::Or, combined, part.root)
                                 : part.root;
         }
-        out.root = combined;
+        out.root = splitNegativeBasePowers(combined);
         return true;
     }
     if (plusMinus > 6) {
@@ -2545,13 +2578,13 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err,
         return true;
     }
     if (branches.size() == 1) {
-        out.root = branches[0];
+        out.root = splitNegativeBasePowers(branches[0]);
         return true;
     }
     std::shared_ptr<Expr> combined = branches[0];
     for (std::size_t i = 1; i < branches.size(); ++i)
         combined = makeBinary(NodeKind::Or, combined, branches[i]);
-    out.root = combined;
+    out.root = splitNegativeBasePowers(combined);
     return true;
 }
 
@@ -2788,6 +2821,135 @@ bool periodOf(const Expr &e, double &period) {
         return false;
     period = common;
     return true;
+}
+
+// ---- Negative-base powers with a variable exponent ---------------------
+// For b < 0 the real value of b^e exists only when e = p/q in lowest terms
+// with q odd, and then it is (-1)^p |b|^e.  Both parities of p occur densely
+// in any interval of exponents, so the solution set of a relation such as
+// y = x^x is dense on the two curves y = +-|x|^x while the interval
+// evaluator cannot represent the sign ambiguity.  Split the relation into its
+// sign cases so the renderer can prove the branches individually:
+//   (b >= 0: b^e) or (b < 0: |b|^e) or (b < 0: -|b|^e)
+// Constant exponents are left alone: a constant rational exponent has one
+// definite sign, and the evaluator already handles integer and odd-denominator
+// powers exactly.
+bool exprHasFreeVariable(const Expr &e) {
+    if (e.kind == NodeKind::Var || e.kind == NodeKind::Param)
+        return true;
+    for (const auto &a : e.args)
+        if (a && exprHasFreeVariable(*a))
+            return true;
+    return false;
+}
+
+bool baseProvablyNonNegative(const Expr &e) {
+    switch (e.kind) {
+    case NodeKind::Number:
+        return e.number >= 0.0;
+    case NodeKind::Abs:
+    case NodeKind::Sqrt:
+    case NodeKind::Exp:
+        return true;
+    case NodeKind::Pow:
+        if (e.args.size() == 2) {
+            const Expr &ex = *e.args[1];
+            if (ex.kind == NodeKind::Number && std::isfinite(ex.number) &&
+                ex.number == std::floor(ex.number) &&
+                ((long long)ex.number) % 2 == 0)
+                return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+void collectNegBasePows(const std::shared_ptr<Expr> &e,
+                        std::vector<const Expr *> &out, size_t limit) {
+    if (!e || out.size() >= limit)
+        return;
+    if (e->kind == NodeKind::Pow && e->args.size() == 2 && e->args[0] &&
+        e->args[1] && exprHasFreeVariable(*e->args[1]) &&
+        !baseProvablyNonNegative(*e->args[0])) {
+        out.push_back(e.get());
+        return;
+    }
+    for (const auto &a : e->args)
+        collectNegBasePows(a, out, limit);
+}
+
+std::shared_ptr<Expr> rebuildWithNegPow(
+    const std::shared_ptr<Expr> &e, const std::vector<const Expr *> &targets,
+    const std::vector<int> &choices) {
+    if (!e)
+        return e;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (e.get() == targets[i]) {
+            const auto &b = e->args[0];
+            const auto &x = e->args[1];
+            if (choices[i] == 0)
+                return e;
+            auto mag = makeBinary(NodeKind::Pow, makeUnary(NodeKind::Abs, b), x);
+            if (choices[i] == 1)
+                return mag;
+            return makeUnary(NodeKind::Neg, mag);
+        }
+    }
+    if (e->args.empty())
+        return e;
+    bool changed = false;
+    std::vector<std::shared_ptr<Expr>> kids;
+    kids.reserve(e->args.size());
+    for (const auto &a : e->args) {
+        auto r = rebuildWithNegPow(a, targets, choices);
+        if (r != a)
+            changed = true;
+        kids.push_back(r);
+    }
+    if (!changed)
+        return e;
+    auto out = makeNode(e->kind);
+    out->number = e->number;
+    out->var = e->var;
+    out->paramName = e->paramName;
+    out->args = std::move(kids);
+    updateHeight(*out);
+    return out;
+}
+
+std::shared_ptr<Expr> splitNegativeBasePowers(const std::shared_ptr<Expr> &root) {
+    std::vector<const Expr *> targets;
+    collectNegBasePows(root, targets, 2);
+    if (targets.empty())
+        return root;
+    const size_t k = targets.size();
+    size_t combos = 1;
+    for (size_t i = 0; i < k; ++i)
+        combos *= 3;
+    std::shared_ptr<Expr> combined;
+    for (size_t c = 0; c < combos; ++c) {
+        std::vector<int> choices(k, 0);
+        size_t v = c;
+        for (size_t i = 0; i < k; ++i) {
+            choices[i] = int(v % 3);
+            v /= 3;
+        }
+        auto body = rebuildWithNegPow(root, targets, choices);
+        std::shared_ptr<Expr> branch;
+        for (size_t i = 0; i < k; ++i) {
+            const auto &b = targets[i]->args[0];
+            std::shared_ptr<Expr> cond;
+            if (choices[i] == 0)
+                cond = makeBinary(NodeKind::Ge, b, makeNumber(0.0));
+            else
+                cond = makeBinary(NodeKind::Lt, b, makeNumber(0.0));
+            branch = branch ? makeBinary(NodeKind::And, branch, cond) : cond;
+        }
+        branch = branch ? makeBinary(NodeKind::And, branch, body) : body;
+        combined = combined ? makeBinary(NodeKind::Or, combined, branch) : branch;
+    }
+    return combined;
 }
 
 } // namespace

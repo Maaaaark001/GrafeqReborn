@@ -9,10 +9,13 @@
 #include <utility>
 #include <vector>
 
+#include "gq_c.h"
+
 constexpr UINT kMsgRenderDone = WM_APP + 10;
 constexpr UINT kMsgViewChanged = WM_APP + 20;
 constexpr UINT kMsgExportDone = WM_APP + 30;
 constexpr UINT kMsgPrintDone = WM_APP + 31;
+constexpr UINT kMsgCopyDone = WM_APP + 32;
 
 struct RelationItem {
     std::string name;
@@ -20,6 +23,11 @@ struct RelationItem {
     std::string type;
     std::string error;
     COLORREF color = RGB(229, 72, 77);
+    // Per-relation styling (P3-2).  Defaults keep the classic look: a 1 px
+    // solid stroke at full opacity.
+    int lineWidth = 1;
+    bool dashed = false;
+    int opacity = 100;
     bool visible = true;
     bool valid = true;
 };
@@ -54,9 +62,21 @@ struct GraphDoc {
 struct Layer {
     int width = 0;
     int height = 0;
-    std::vector<unsigned char> rgba; // RGB=0, A=0/105/255 mask
+    // rgb is 0, alpha is the paint weight: 255 for a proven pixel, 105 for an
+    // undecided one, and for an equality curve the measured edge coverage.
+    std::vector<unsigned char> rgba;
+    // The renderer's per-pixel verdict (0 false, 1 true, 2 undecided), when
+    // the frame carried one.  The alpha above cannot stand in for it: a
+    // proven curve edge pixel has partial coverage and would read as
+    // uncertain.  Empty for a frame without a verdict channel.
+    std::vector<unsigned char> state;
     COLORREF color = RGB(0, 0, 0);
     bool visible = true;
+    // Per-relation styling copied from the relation (P3-2): stroke width in
+    // pixels, dashed stroke and opacity percent.
+    int lineWidth = 1;
+    bool dashed = false;
+    int opacity = 100;
 };
 
 struct RenderOutput {
@@ -81,6 +101,12 @@ struct RenderOutput {
     int antialias = 1;
     double ms = 0.0;
     std::string error;
+    // Previous-frame reuse (P1-6): the expression this frame belongs to, the
+    // view box it was rendered in and the leaves it ended on, so the next
+    // frame of a contained view can start from them.
+    std::string expression;
+    double viewXMin = 0.0, viewXMax = 0.0, viewYMin = 0.0, viewYMax = 0.0;
+    std::vector<GqPrevLeaf> leaves;
 };
 
 // A final notification carries authoritative counts and the stop reason but no

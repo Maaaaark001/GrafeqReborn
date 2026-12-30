@@ -1,9 +1,9 @@
 #include "gqs_export.h"
+#include "utf8_io.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <string>
 
 namespace {
@@ -98,6 +98,40 @@ bool encodeRange24(double lo, double hi, std::string &out) {
     return true;
 }
 
+/* Classic GrafEq stores a bound as a 12-byte float with a four-bit
+   exponent, so only about 0.002..128 in magnitude is representable.  A view
+   zoomed past that still needs a file: clamp the bounds into the representable
+   window, keeping lo < hi, and rely on the extra JSON record for the exact
+   numbers when this program reads the file back. */
+double clampRepresentableBound(double v, double loLimit, double hiLimit) {
+    if (v == 0.0)
+        return 0.0;
+    if (v > 0.0)
+        return std::min(std::max(v, loLimit), hiLimit);
+    return -std::min(std::max(-v, loLimit), hiLimit);
+}
+
+bool encodeRangeOrFallback(double lo, double hi, std::string &out) {
+    if (encodeRange24(lo, hi, out))
+        return true;
+    if (!std::isfinite(lo) || !std::isfinite(hi) || !(lo < hi))
+        return false;
+    const double loLimit = std::ldexp(1.0, -9); // 0.001953125
+    const double hiLimit = std::nextafter(128.0, 0.0);
+    double a = clampRepresentableBound(lo, loLimit, hiLimit);
+    double b = clampRepresentableBound(hi, loLimit, hiLimit);
+    if (!(a < b)) {
+        if (b <= 0.0) {
+            a = -hiLimit;
+            b = -loLimit;
+        } else {
+            a = loLimit;
+            b = hiLimit;
+        }
+    }
+    return encodeRange24(a, b, out);
+}
+
 /* Colours are three big-endian 16-bit channels whose high byte is the 8-bit
    RGB component; the importer reads bytes 0/2/4.  GrafEq writes both bytes of
    each channel, so duplicate the component. */
@@ -129,25 +163,37 @@ std::string encodeExpressionText(const std::string &expression) {
     return out;
 }
 
-/* Replace `&&` / ` and ` with GrafEq's \t conjunct separator. */
+/* Replace `&&` / ` and ` with GrafEq's \t conjunct separator.  The word form
+   only counts when it stands alone between non-identifier characters, so an
+   identifier or literal that happens to contain " and " is left untouched. */
 std::string joinConjuncts(const std::string &expression) {
     std::string joined;
-    std::size_t start = 0;
-    while (true) {
-        const std::size_t amp = expression.find("&&", start);
-        const std::size_t word = expression.find(" and ", start);
-        std::size_t cut = std::string::npos;
-        if (amp != std::string::npos)
-            cut = amp;
-        if (word != std::string::npos && (cut == std::string::npos || word < cut))
-            cut = word;
-        if (cut == std::string::npos) {
-            joined += expression.substr(start);
-            break;
+    joined.reserve(expression.size());
+    const std::size_t n = expression.size();
+    const auto isIdent = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    for (std::size_t i = 0; i < n;) {
+        if (i + 1 < n && expression[i] == '&' && expression[i + 1] == '&') {
+            joined.push_back('\t');
+            i += 2;
+            continue;
         }
-        joined += expression.substr(start, cut - start);
-        joined.push_back('\t');
-        start = cut + (cut == amp ? 2 : 5);
+        if (expression.compare(i, 5, " and ") == 0) {
+            const bool beforeOk =
+                i == 0 || !isIdent(static_cast<unsigned char>(expression[i - 1]));
+            const bool afterOk =
+                i + 5 >= n ||
+                !isIdent(static_cast<unsigned char>(expression[i + 5]));
+            if (beforeOk && afterOk) {
+                joined.push_back('\t');
+                i += 5;
+                continue;
+            }
+        }
+        joined.push_back(expression[i]);
+        ++i;
     }
     return joined;
 }
@@ -190,8 +236,8 @@ bool exportGqsFile(const std::string &path,
     }
 
     std::string xRange, yRange;
-    if (!encodeRange24(view.xmin, view.xmax, xRange) ||
-        !encodeRange24(view.ymin, view.ymax, yRange)) {
+    if (!encodeRangeOrFallback(view.xmin, view.xmax, xRange) ||
+        !encodeRangeOrFallback(view.ymin, view.ymax, yRange)) {
         if (error)
             *error = "View range cannot be represented in the .gqs format "
                      "(each bound must be 0 or about 0.002 to 128 in magnitude)";
@@ -269,6 +315,8 @@ bool exportGqsFile(const std::string &path,
         viewInner = joinRecords(viewInner, record(10, 3, std::string{char(1)}));
         if (view.blendColors)
             viewInner = joinRecords(viewInner, record(11, 3, std::string{char(1)}));
+        if (!view.extraJson.empty())
+            viewInner = joinRecords(viewInner, record(15, 5, view.extraJson));
         body += record(3, 2, object(viewInner));
     }
 
@@ -277,19 +325,14 @@ bool exportGqsFile(const std::string &path,
     static const char kHeader[] = "GrafEq\0Graph\0GrafEq 2.04\0GrafEq 2.05b\0\0";
     const std::string header(kHeader, sizeof(kHeader) - 1);
 
-    const std::filesystem::path fsPath(
-        std::u8string(reinterpret_cast<const char8_t *>(path.data()), path.size()));
-    std::ofstream f(fsPath, std::ios::binary | std::ios::trunc);
-    if (!f) {
+    std::string fileData;
+    fileData.reserve(header.size() + body.size());
+    fileData += header;
+    fileData += body;
+    if (!gq_write_file_atomic_utf8(path.c_str(), fileData.data(),
+                                   fileData.size())) {
         if (error)
             *error = "Cannot write file: " + path;
-        return false;
-    }
-    f.write(header.data(), std::streamsize(header.size()));
-    f.write(body.data(), std::streamsize(body.size()));
-    if (!f) {
-        if (error)
-            *error = "Write failed: " + path;
         return false;
     }
     return true;

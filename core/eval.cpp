@@ -999,35 +999,84 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
         Eval a = evalArith(*e.args[0], box);
         if (a.dom == Domain::Empty)
             return makeEmpty();
-        arb_t s, c, as, ac, den;
+        // GrafEq's square (q) and diamond (d) trigonometric functions are
+        // not the circular ones with 2*pi.  The diamond sine/cosine trace the
+        // diamond |u|+|v|=1 at uniform perimeter speed: a triangle wave of
+        // period 4, (2/pi)*asin(sin(pi*t/2)) and (2/pi)*asin(cos(pi*t/2)).
+        // The square sine/cosine trace the square max(|u|,|v|)=1 at uniform
+        // perimeter speed: a trapezoid of period 8, the triangle wave of
+        // amplitude 2 clipped to [-1,1].
+        const bool tri = (e.kind == NodeKind::SinD || e.kind == NodeKind::CosD);
+        const bool sine = (e.kind == NodeKind::SinD || e.kind == NodeKind::SinQ);
+        arb_t pi, u, s, r, one, mone, lo_eps, hi_eps, eps;
+        arb_init(pi);
+        arb_init(u);
         arb_init(s);
-        arb_init(c);
-        arb_init(as);
-        arb_init(ac);
-        arb_init(den);
-        arb_sin(s, a.v, gEvalPrec);
-        arb_cos(c, a.v, gEvalPrec);
-        arb_abs(as, s);
-        arb_abs(ac, c);
-        if (e.kind == NodeKind::SinQ || e.kind == NodeKind::CosQ)
-            arb_max(den, as, ac, gEvalPrec);
+        arb_init(r);
+        arb_init(one);
+        arb_init(mone);
+        arb_init(lo_eps);
+        arb_init(hi_eps);
+        arb_init(eps);
+        arb_const_pi(pi, gEvalPrec);
+        arb_div_ui(u, pi, tri ? 2 : 4, gEvalPrec);
+        arb_mul(u, u, a.v, gEvalPrec);
+        if (sine)
+            arb_sin(s, u, gEvalPrec);
         else
-            arb_add(den, as, ac, gEvalPrec);
-        if (arb_contains_zero(den)) {
-            arb_clear(s); arb_clear(c); arb_clear(as);
-            arb_clear(ac); arb_clear(den);
-            return makePartial();
+            arb_cos(s, u, gEvalPrec);
+        // Keep the asin argument strictly inside its domain: the true values
+        // of sin/cos always lie in [-1,1], and at the endpoints asin is
+        // exactly +/-pi/2.  Arb's asin returns NaN on an interval that
+        // touches +/-1, so evaluate it on the interior and widen to the
+        // endpoint when the argument can reach it.  This keeps a rigorous
+        // enclosure while removing the boundary NaN at the wave peaks.
+        arb_set_ui(one, 1);
+        arb_neg(mone, one);
+        const bool nearNeg = arb_contains(s, mone);
+        const bool nearPos = arb_contains(s, one);
+        arb_mul_2exp_si(eps, one, -static_cast<slong>(gEvalPrec > 8 ? gEvalPrec - 4 : 4));
+        arb_sub(hi_eps, one, eps, gEvalPrec);
+        arb_neg(lo_eps, hi_eps);
+        arb_max(s, s, lo_eps, gEvalPrec);
+        arb_min(s, s, hi_eps, gEvalPrec);
+        arb_asin(r, s, gEvalPrec);
+        if (nearNeg) {
+            arb_t endv;
+            arb_init(endv);
+            arb_div_ui(endv, pi, 2, gEvalPrec);
+            arb_neg(endv, endv);
+            arb_union(r, r, endv, gEvalPrec);
+            arb_clear(endv);
+        }
+        if (nearPos) {
+            arb_t endv;
+            arb_init(endv);
+            arb_div_ui(endv, pi, 2, gEvalPrec);
+            arb_union(r, r, endv, gEvalPrec);
+            arb_clear(endv);
+        }
+        if (tri)
+            arb_mul_ui(r, r, 2, gEvalPrec);
+        else
+            arb_mul_ui(r, r, 4, gEvalPrec);
+        arb_div(r, r, pi, gEvalPrec);
+        if (!tri) {
+            arb_max(r, r, mone, gEvalPrec);
+            arb_min(r, r, one, gEvalPrec);
         }
         Eval out;
         out.dom = a.dom;
-        arb_div(out.v,
-                (e.kind == NodeKind::SinQ || e.kind == NodeKind::SinD) ? s : c,
-                den, gEvalPrec);
-        const bool ok = arb_is_finite(out.v);
-        arb_clear(s); arb_clear(c); arb_clear(as); arb_clear(ac); arb_clear(den);
-        if (!ok) {
-            out.dom = Domain::Partial;
-        }
+        arb_set(out.v, r);
+        arb_clear(eps);
+        arb_clear(hi_eps);
+        arb_clear(lo_eps);
+        arb_clear(mone);
+        arb_clear(one);
+        arb_clear(r);
+        arb_clear(s);
+        arb_clear(u);
+        arb_clear(pi);
         return out;
     }
     case NodeKind::Atan: {
@@ -1776,7 +1825,12 @@ bool compareRealGcd(const Expr &e, const Box &box, Tri &result) {
     double aLo = 0.0, aHi = 0.0, bLo = 0.0, bHi = 0.0;
     arbBounds(real.v, &aLo, &aHi);
     arbBounds(target.v, &bLo, &bHi);
-    if (!(aHi > aLo) && op != NodeKind::Eq && op != NodeKind::Ne)
+    // A degenerate (point) interval has no positive width, and
+    // maxPossibleRealGcd below returns 0 for it.  Falling through to the
+    // generic evaluator keeps the exact rational gcd: gcd(0.5, 1) = 0.5 used
+    // to be reported as false.  The generic path is conservative for any
+    // ball whose double bounds merely round to a point as well.
+    if (!(aHi > aLo))
         return false;
     const std::vector<long long> divs = divisorsOf(k);
     const double maxG = maxPossibleRealGcd(aLo, aHi, k, divs);
@@ -1821,6 +1875,805 @@ bool compareRealGcd(const Expr &e, const Box &box, Tri &result) {
     }
     result = Tri::Unknown;
     return true;
+}
+
+// ------------------------------------------------------- mean-value form
+// Rigorous first-order mean-value form for a scalar expression on a box:
+//   D(box) ⊆ D(c) + ∂D/∂x(box)·(box.x − cx) + ∂D/∂y(box)·(box.y − cy)
+// where c is the centre of the box.  The derivative enclosures are computed
+// with the same interval arithmetic as the value, so the form is sound; a
+// node whose partial derivatives are not defined on the whole box makes the
+// form unavailable.  It is consulted only when the plain interval
+// evaluation of a comparison is undecided: the plain form loses because a
+// variable occurs several times (sin(x)/x − y near x = 0, sin(x) − x), and
+// the mean-value form separates those terms again.
+
+struct AdBox {
+    Eval v;
+    arb_t dx;
+    arb_t dy;
+    AdBox() {
+        arb_init(dx);
+        arb_init(dy);
+        arb_zero(dx);
+        arb_zero(dy);
+    }
+    ~AdBox() {
+        arb_clear(dx);
+        arb_clear(dy);
+    }
+    AdBox(const AdBox &) = delete;
+    AdBox &operator=(const AdBox &) = delete;
+    AdBox(AdBox &&o) noexcept : v(std::move(o.v)) {
+        arb_init(dx);
+        arb_init(dy);
+        arb_swap(dx, o.dx);
+        arb_swap(dy, o.dy);
+    }
+};
+
+// True when the enclosure is a single integer of moderate size.
+static bool adExactInt(const arb_t x, double &out) {
+    if (!arb_is_int(x))
+        return false;
+    fmpz_t z;
+    fmpz_init(z);
+    bool ok = arb_get_unique_fmpz(z, x);
+    if (ok) {
+        out = fmpz_get_d(z);
+        if (!std::isfinite(out) || std::fabs(out) > 1e6)
+            ok = false;
+    }
+    fmpz_clear(z);
+    return ok;
+}
+
+// Evaluate a subtree at a point box with a fresh cache generation, so that
+// shared-subtree slots cached for the enclosing interval box are not reused.
+static Eval evalArithFresh(const Expr &e, const Box &box) {
+    const int savedDepth = gEvalDepth;
+    unsigned g = gGeneration + 1u;
+    if (g == 0u) {
+        std::fill(gSlotGeneration.begin(), gSlotGeneration.end(), 0u);
+        g = 1u;
+    }
+    gGeneration = g;
+    // A non-zero depth keeps evalArith from bumping the generation again;
+    // every slot written here carries generation g.
+    gEvalDepth = std::max(1, savedDepth);
+    Eval out = evalArith(e, box);
+    gEvalDepth = savedDepth;
+    // Never hand generation g back to the enclosing evaluation: its next
+    // top-level call bumps by one and would otherwise hit the slots just
+    // filled for this different box (stale values for shared subtrees).
+    unsigned next = g + 1u;
+    if (next == 0u) {
+        std::fill(gSlotGeneration.begin(), gSlotGeneration.end(), 0u);
+        next = 1u;
+    }
+    gGeneration = next;
+    return out;
+}
+
+// Value and the two partial-derivative enclosures of `e` over `box`.  Returns
+// false when a derivative is not defined on the whole box, or when the node
+// kind is not differentiated (the caller then falls back to the plain form).
+static bool evalAdArb(const Expr &e, const Box &box, AdBox &out) {
+    const slong P = gEvalPrec;
+    switch (e.kind) {
+    case NodeKind::Number:
+    case NodeKind::Pi:
+    case NodeKind::E: {
+        out.v = evalArith(e, box);
+        if (out.v.dom != Domain::Full)
+            return false;
+        arb_zero(out.dx);
+        arb_zero(out.dy);
+        return true;
+    }
+    case NodeKind::Var: {
+        out.v = evalArith(e, box);
+        if (out.v.dom != Domain::Full)
+            return false;
+        if (e.var == Var::X) {
+            arb_set_d(out.dx, 1.0);
+            arb_zero(out.dy);
+            return true;
+        }
+        if (e.var == Var::Y) {
+            arb_zero(out.dx);
+            arb_set_d(out.dy, 1.0);
+            return true;
+        }
+        if (e.var == Var::R) {
+            // r = sqrt(x²+y²): dr/dx = x/r, dr/dy = y/r; undefined at r = 0.
+            if (arb_contains_zero(out.v.v))
+                return false;
+            Eval x, y;
+            setInterval(x, box.x0, box.x1);
+            setInterval(y, box.y0, box.y1);
+            arb_div(out.dx, x.v, out.v.v, P);
+            arb_div(out.dy, y.v, out.v.v, P);
+            return arb_is_finite(out.dx) && arb_is_finite(out.dy);
+        }
+        // theta = atan2(y, x): undefined at the origin and discontinuous on
+        // the negative x-axis, so only the half plane x > 0 is admitted.
+        if (!(box.x0 > 0.0))
+            return false;
+        Eval x, y;
+        setInterval(x, box.x0, box.x1);
+        setInterval(y, box.y0, box.y1);
+        arb_t r2, t;
+        arb_init(r2);
+        arb_init(t);
+        arb_mul(r2, x.v, x.v, P);
+        arb_mul(t, y.v, y.v, P);
+        arb_add(r2, r2, t, P);
+        bool ok = !arb_contains_zero(r2);
+        if (ok) {
+            // ∂θ/∂x = -y/r², ∂θ/∂y = x/r²
+            arb_neg(t, y.v);
+            arb_div(out.dx, t, r2, P);
+            arb_div(out.dy, x.v, r2, P);
+            ok = arb_is_finite(out.dx) && arb_is_finite(out.dy);
+        }
+        arb_clear(r2);
+        arb_clear(t);
+        return ok;
+    }
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Div: {
+        if (e.args.size() != 2)
+            return false;
+        AdBox a, b;
+        if (!evalAdArb(*e.args[0], box, a) || !evalAdArb(*e.args[1], box, b))
+            return false;
+        arb_t t1, t2, t3;
+        arb_init(t1);
+        arb_init(t2);
+        arb_init(t3);
+        bool ok = true;
+        if (e.kind == NodeKind::Add) {
+            arb_add(out.v.v, a.v.v, b.v.v, P);
+            arb_add(out.dx, a.dx, b.dx, P);
+            arb_add(out.dy, a.dy, b.dy, P);
+        } else if (e.kind == NodeKind::Sub) {
+            arb_sub(out.v.v, a.v.v, b.v.v, P);
+            arb_sub(out.dx, a.dx, b.dx, P);
+            arb_sub(out.dy, a.dy, b.dy, P);
+        } else if (e.kind == NodeKind::Mul) {
+            // (a·b)' = a'·b + a·b'
+            arb_mul(out.v.v, a.v.v, b.v.v, P);
+            arb_mul(t1, a.dx, b.v.v, P);
+            arb_mul(t2, a.v.v, b.dx, P);
+            arb_add(out.dx, t1, t2, P);
+            arb_mul(t1, a.dy, b.v.v, P);
+            arb_mul(t2, a.v.v, b.dy, P);
+            arb_add(out.dy, t1, t2, P);
+        } else {
+            if (arb_contains_zero(b.v.v)) {
+                ok = false;
+            } else {
+                // (a/b)' = (a'·b − a·b') / b²
+                arb_div(out.v.v, a.v.v, b.v.v, P);
+                arb_mul(t1, b.v.v, b.v.v, P);
+                arb_mul(t2, a.dx, b.v.v, P);
+                arb_mul(t3, a.v.v, b.dx, P);
+                arb_sub(t3, t2, t3, P);
+                arb_div(out.dx, t3, t1, P);
+                arb_mul(t2, a.dy, b.v.v, P);
+                arb_mul(t3, a.v.v, b.dy, P);
+                arb_sub(t3, t2, t3, P);
+                arb_div(out.dy, t3, t1, P);
+            }
+        }
+        arb_clear(t1);
+        arb_clear(t2);
+        arb_clear(t3);
+        if (!ok)
+            return false;
+        out.v.dom = Domain::Full;
+        return arb_is_finite(out.v.v) && arb_is_finite(out.dx) &&
+               arb_is_finite(out.dy);
+    }
+    case NodeKind::Neg: {
+        if (e.args.size() != 1)
+            return false;
+        AdBox a;
+        if (!evalAdArb(*e.args[0], box, a))
+            return false;
+        out.v = std::move(a.v);
+        arb_neg(out.dx, a.dx);
+        arb_neg(out.dy, a.dy);
+        return true;
+    }
+    case NodeKind::Abs: {
+        if (e.args.size() != 1)
+            return false;
+        AdBox a;
+        if (!evalAdArb(*e.args[0], box, a))
+            return false;
+        if (arb_is_positive(a.v.v)) {
+            arb_abs(out.v.v, a.v.v);
+            arb_set(out.dx, a.dx);
+            arb_set(out.dy, a.dy);
+        } else if (arb_is_negative(a.v.v)) {
+            arb_abs(out.v.v, a.v.v);
+            arb_neg(out.dx, a.dx);
+            arb_neg(out.dy, a.dy);
+        } else {
+            return false; // |x| is not differentiable where the sign is open
+        }
+        out.v.dom = Domain::Full;
+        return arb_is_finite(out.dx) && arb_is_finite(out.dy);
+    }
+    case NodeKind::Pow: {
+        if (e.args.size() != 2)
+            return false;
+        AdBox a, b;
+        if (!evalAdArb(*e.args[0], box, a) || !evalAdArb(*e.args[1], box, b))
+            return false;
+        const bool constExp = arb_is_zero(b.dx) && arb_is_zero(b.dy);
+        arb_t f, t;
+        arb_init(f);
+        arb_init(t);
+        bool ok = true;
+        double n = 0.0;
+        if (constExp && adExactInt(b.v.v, n)) {
+            // Integer exponent: polynomial, defined on the whole real line for
+            // n ≥ 0, and on the non-zero reals for n < 0.
+            if (n == 0.0) {
+                arb_set_si(out.v.v, 1);
+                arb_zero(out.dx);
+                arb_zero(out.dy);
+            } else if (n == 1.0) {
+                arb_set(out.v.v, a.v.v);
+                arb_set(out.dx, a.dx);
+                arb_set(out.dy, a.dy);
+            } else {
+                if (n < 0.0 && arb_contains_zero(a.v.v)) {
+                    ok = false;
+                } else {
+                    arb_pow(out.v.v, a.v.v, b.v.v, P);
+                    // d/dx aⁿ = n·aⁿ⁻¹·a'
+                    if (n >= 2.0) {
+                        powIntegerInterval(f, a.v.v, static_cast<unsigned long>(n - 1.0));
+                    } else {
+                        // n < 0: aⁿ⁻¹ = aⁿ / a
+                        arb_div(f, out.v.v, a.v.v, P);
+                    }
+                    arb_set_d(t, n);
+                    arb_mul(f, f, t, P);
+                    arb_mul(out.dx, f, a.dx, P);
+                    arb_mul(out.dy, f, a.dy, P);
+                }
+            }
+        } else {
+            // Real exponent: a > 0 makes a^b differentiable on the box.
+            if (!arb_is_positive(a.v.v)) {
+                ok = false;
+            } else {
+                arb_pow(out.v.v, a.v.v, b.v.v, P);
+                // a^b·(b'·ln a + b·a'/a)
+                arb_t lna, bx, by, t2;
+                arb_init(lna);
+                arb_init(bx);
+                arb_init(by);
+                arb_init(t2);
+                arb_log(lna, a.v.v, P);
+                arb_mul(bx, b.dx, lna, P);
+                arb_mul(t2, b.v.v, a.dx, P);
+                arb_div(t2, t2, a.v.v, P);
+                arb_add(bx, bx, t2, P);
+                arb_mul(out.dx, out.v.v, bx, P);
+                arb_mul(by, b.dy, lna, P);
+                arb_mul(t2, b.v.v, a.dy, P);
+                arb_div(t2, t2, a.v.v, P);
+                arb_add(by, by, t2, P);
+                arb_mul(out.dy, out.v.v, by, P);
+                arb_clear(lna);
+                arb_clear(bx);
+                arb_clear(by);
+                arb_clear(t2);
+            }
+        }
+        arb_clear(f);
+        arb_clear(t);
+        if (!ok)
+            return false;
+        out.v.dom = Domain::Full;
+        return arb_is_finite(out.v.v) && arb_is_finite(out.dx) &&
+               arb_is_finite(out.dy);
+    }
+    case NodeKind::Exp:
+    case NodeKind::Log:
+    case NodeKind::Log10:
+    case NodeKind::Log2:
+    case NodeKind::Sqrt:
+    case NodeKind::Asin:
+    case NodeKind::Acos:
+    case NodeKind::Acosh:
+    case NodeKind::Atanh:
+    case NodeKind::Atan:
+    case NodeKind::Sin:
+    case NodeKind::Cos:
+    case NodeKind::Tan:
+    case NodeKind::Cot:
+    case NodeKind::Sec:
+    case NodeKind::Csc:
+    case NodeKind::Sinh:
+    case NodeKind::Cosh:
+    case NodeKind::Tanh:
+    case NodeKind::Asinh: {
+        if (e.args.size() != 1)
+            return false;
+        AdBox a;
+        if (!evalAdArb(*e.args[0], box, a))
+            return false;
+        arb_t f, t, u;
+        arb_init(f);
+        arb_init(t);
+        arb_init(u);
+        bool ok = true;
+        switch (e.kind) {
+        case NodeKind::Exp:
+            arb_exp(out.v.v, a.v.v, P);
+            arb_set(f, out.v.v);
+            break;
+        case NodeKind::Log:
+            if (!arb_is_positive(a.v.v)) { ok = false; break; }
+            arb_log(out.v.v, a.v.v, P);
+            arb_set_si(f, 1);
+            arb_div(f, f, a.v.v, P);
+            break;
+        case NodeKind::Log10:
+            if (!arb_is_positive(a.v.v)) { ok = false; break; }
+            arb_log(out.v.v, a.v.v, P);
+            arb_const_log10(t, P);
+            arb_div(out.v.v, out.v.v, t, P);
+            arb_set_si(f, 1);
+            arb_mul(t, t, a.v.v, P);
+            arb_div(f, f, t, P);
+            break;
+        case NodeKind::Log2:
+            if (!arb_is_positive(a.v.v)) { ok = false; break; }
+            arb_log(out.v.v, a.v.v, P);
+            arb_const_log2(t, P);
+            arb_div(out.v.v, out.v.v, t, P);
+            arb_set_si(f, 1);
+            arb_mul(t, t, a.v.v, P);
+            arb_div(f, f, t, P);
+            break;
+        case NodeKind::Sqrt:
+            // The derivative needs a > 0; at a = 0 it is unbounded.
+            if (!arb_is_positive(a.v.v)) { ok = false; break; }
+            arb_sqrt(out.v.v, a.v.v, P);
+            arb_set_si(f, 1);
+            arb_set_d(t, 2.0);
+            arb_mul(t, t, out.v.v, P);
+            arb_div(f, f, t, P);
+            break;
+        case NodeKind::Asin:
+        case NodeKind::Acos: {
+            // |a| < 1 on the whole box.
+            arb_set_si(t, 1);
+            arb_sub(t, t, a.v.v, P);
+            arb_set_si(u, 1);
+            arb_add(u, u, a.v.v, P);
+            if (!arb_is_positive(t) || !arb_is_positive(u)) { ok = false; break; }
+            if (e.kind == NodeKind::Asin) arb_asin(out.v.v, a.v.v, P);
+            else arb_acos(out.v.v, a.v.v, P);
+            arb_mul(t, t, u, P);
+            arb_sqrt(t, t, P);
+            arb_set_si(f, 1);
+            arb_div(f, f, t, P);
+            if (e.kind == NodeKind::Acos) arb_neg(f, f);
+            break;
+        }
+        case NodeKind::Acosh: {
+            arb_set_si(t, 1);
+            arb_sub(t, a.v.v, t, P);
+            if (!arb_is_positive(t)) { ok = false; break; }
+            arb_acosh(out.v.v, a.v.v, P);
+            arb_set_si(u, 1);
+            arb_add(u, a.v.v, u, P);
+            arb_mul(t, t, u, P);
+            arb_sqrt(t, t, P);
+            arb_set_si(f, 1);
+            arb_div(f, f, t, P);
+            break;
+        }
+        case NodeKind::Atanh: {
+            arb_set_si(t, 1);
+            arb_sub(t, t, a.v.v, P);
+            arb_set_si(u, 1);
+            arb_add(u, u, a.v.v, P);
+            if (!arb_is_positive(t) || !arb_is_positive(u)) { ok = false; break; }
+            arb_atanh(out.v.v, a.v.v, P);
+            arb_mul(t, t, u, P);
+            arb_set_si(f, 1);
+            arb_div(f, f, t, P);
+            break;
+        }
+        case NodeKind::Atan: {
+            arb_atan(out.v.v, a.v.v, P);
+            arb_mul(t, a.v.v, a.v.v, P);
+            arb_set_si(u, 1);
+            arb_add(t, t, u, P);
+            arb_set_si(f, 1);
+            arb_div(f, f, t, P);
+            break;
+        }
+        case NodeKind::Sin:
+            arb_sin(out.v.v, a.v.v, P);
+            arb_cos(f, a.v.v, P);
+            break;
+        case NodeKind::Cos:
+            arb_cos(out.v.v, a.v.v, P);
+            arb_sin(f, a.v.v, P);
+            arb_neg(f, f);
+            break;
+        case NodeKind::Tan:
+            arb_cos(t, a.v.v, P);
+            if (arb_contains_zero(t)) { ok = false; break; }
+            arb_tan(out.v.v, a.v.v, P);
+            arb_mul(f, t, t, P);
+            arb_set_si(u, 1);
+            arb_div(f, u, f, P);
+            break;
+        case NodeKind::Cot:
+            arb_sin(t, a.v.v, P);
+            if (arb_contains_zero(t)) { ok = false; break; }
+            arb_cot(out.v.v, a.v.v, P);
+            arb_mul(f, t, t, P);
+            arb_set_si(u, -1);
+            arb_div(f, u, f, P);
+            break;
+        case NodeKind::Sec:
+            arb_cos(t, a.v.v, P);
+            if (arb_contains_zero(t)) { ok = false; break; }
+            arb_sec(out.v.v, a.v.v, P);
+            arb_sin(u, a.v.v, P);
+            arb_mul(t, t, t, P);
+            arb_div(f, u, t, P);
+            break;
+        case NodeKind::Csc:
+            arb_sin(t, a.v.v, P);
+            if (arb_contains_zero(t)) { ok = false; break; }
+            arb_csc(out.v.v, a.v.v, P);
+            arb_cos(u, a.v.v, P);
+            arb_neg(u, u);
+            arb_mul(t, t, t, P);
+            arb_div(f, u, t, P);
+            break;
+        case NodeKind::Sinh:
+            arb_sinh(out.v.v, a.v.v, P);
+            arb_cosh(f, a.v.v, P);
+            break;
+        case NodeKind::Cosh:
+            arb_cosh(out.v.v, a.v.v, P);
+            arb_sinh(f, a.v.v, P);
+            break;
+        case NodeKind::Tanh:
+            arb_tanh(out.v.v, a.v.v, P);
+            arb_mul(t, out.v.v, out.v.v, P);
+            arb_set_si(u, 1);
+            arb_sub(f, u, t, P);
+            break;
+        case NodeKind::Asinh:
+            arb_asinh(out.v.v, a.v.v, P);
+            arb_mul(t, a.v.v, a.v.v, P);
+            arb_set_si(u, 1);
+            arb_add(t, t, u, P);
+            arb_sqrt(t, t, P);
+            arb_set_si(f, 1);
+            arb_div(f, f, t, P);
+            break;
+        default:
+            ok = false;
+            break;
+        }
+        if (ok) {
+            arb_mul(out.dx, f, a.dx, P);
+            arb_mul(out.dy, f, a.dy, P);
+            out.v.dom = Domain::Full;
+            ok = arb_is_finite(out.v.v) && arb_is_finite(out.dx) &&
+                 arb_is_finite(out.dy);
+        }
+        arb_clear(f);
+        arb_clear(t);
+        arb_clear(u);
+        return ok;
+    }
+    case NodeKind::Floor:
+    case NodeKind::Ceil:
+    case NodeKind::Round:
+    case NodeKind::RoundDown:
+    case NodeKind::Trunc:
+    case NodeKind::Sign: {
+        if (e.args.size() != 1)
+            return false;
+        out.v = evalArith(e, box);
+        if (out.v.dom != Domain::Full)
+            return false;
+        // A step function whose value is a single integer on the box is
+        // constant there, so its derivative is zero.
+        if (!arb_is_int(out.v.v))
+            return false;
+        arb_zero(out.dx);
+        arb_zero(out.dy);
+        return true;
+    }
+    case NodeKind::Min:
+    case NodeKind::Max: {
+        if (e.args.size() != 2)
+            return false;
+        AdBox a, b;
+        if (!evalAdArb(*e.args[0], box, a) || !evalAdArb(*e.args[1], box, b))
+            return false;
+        bool takeA;
+        if (e.kind == NodeKind::Min) {
+            if (arb_lt(a.v.v, b.v.v)) takeA = true;
+            else if (arb_gt(a.v.v, b.v.v)) takeA = false;
+            else return false;
+            arb_min(out.v.v, a.v.v, b.v.v, P);
+        } else {
+            if (arb_gt(a.v.v, b.v.v)) takeA = true;
+            else if (arb_lt(a.v.v, b.v.v)) takeA = false;
+            else return false;
+            arb_max(out.v.v, a.v.v, b.v.v, P);
+        }
+        const AdBox &pick = takeA ? a : b;
+        arb_set(out.dx, pick.dx);
+        arb_set(out.dy, pick.dy);
+        out.v.dom = Domain::Full;
+        return true;
+    }
+    case NodeKind::Mod: {
+        if (e.args.size() != 2)
+            return false;
+        AdBox a, b;
+        if (!evalAdArb(*e.args[0], box, a) || !evalAdArb(*e.args[1], box, b))
+            return false;
+        if (arb_contains_zero(b.v.v))
+            return false;
+        const int sb = arb_is_positive(b.v.v) ? 1 : -1;
+        arb_t absb, q, k, t, t2;
+        arb_init(absb);
+        arb_init(q);
+        arb_init(k);
+        arb_init(t);
+        arb_init(t2);
+        arb_abs(absb, b.v.v);
+        arb_div(q, a.v.v, absb, P);
+        arb_floor(k, q, P);
+        bool ok = arb_is_int(k);
+        double kd = 0.0;
+        if (ok)
+            ok = adExactInt(k, kd);
+        if (ok) {
+            // mod(a, b) = a − |b|·floor(a/|b|) with floor(a/|b|) = k constant.
+            arb_mul(t, absb, k, P);
+            arb_sub(out.v.v, a.v.v, t, P);
+            arb_set_si(t, sb);
+            arb_mul(t, t, k, P);
+            arb_mul(t2, t, b.dx, P);
+            arb_sub(out.dx, a.dx, t2, P);
+            arb_mul(t2, t, b.dy, P);
+            arb_sub(out.dy, a.dy, t2, P);
+            out.v.dom = Domain::Full;
+            ok = arb_is_finite(out.v.v) && arb_is_finite(out.dx) &&
+                 arb_is_finite(out.dy);
+        }
+        arb_clear(absb);
+        arb_clear(q);
+        arb_clear(k);
+        arb_clear(t);
+        arb_clear(t2);
+        return ok;
+    }
+    case NodeKind::Sinc: {
+        if (e.args.size() != 1)
+            return false;
+        AdBox a;
+        if (!evalAdArb(*e.args[0], box, a))
+            return false;
+        if (arb_contains_zero(a.v.v))
+            return false; // the derivative formula divides by x
+        arb_t f, t;
+        arb_init(f);
+        arb_init(t);
+        arb_sinc(out.v.v, a.v.v, P);
+        // sinc'(x) = (cos x − sinc x) / x
+        arb_cos(t, a.v.v, P);
+        arb_sub(t, t, out.v.v, P);
+        arb_div(f, t, a.v.v, P);
+        arb_mul(out.dx, f, a.dx, P);
+        arb_mul(out.dy, f, a.dy, P);
+        arb_clear(f);
+        arb_clear(t);
+        out.v.dom = Domain::Full;
+        return arb_is_finite(out.v.v) && arb_is_finite(out.dx) &&
+               arb_is_finite(out.dy);
+    }
+    case NodeKind::Root: {
+        if (e.args.size() != 2)
+            return false;
+        AdBox n, a;
+        if (!evalAdArb(*e.args[0], box, n) || !evalAdArb(*e.args[1], box, a))
+            return false;
+        if (!arb_is_zero(n.dx) || !arb_is_zero(n.dy))
+            return false;
+        double nd = 0.0;
+        if (!adExactInt(n.v.v, nd) || nd < 1.0)
+            return false;
+        if (arb_contains_zero(a.v.v))
+            return false; // derivative at 0 is unbounded
+        out.v = evalArith(e, box);
+        if (out.v.dom != Domain::Full)
+            return false;
+        // d/da a^(1/n) = a^(1/n) / (n·a)
+        arb_t f, t;
+        arb_init(f);
+        arb_init(t);
+        arb_set_d(t, nd);
+        arb_mul(t, t, a.v.v, P);
+        arb_div(f, out.v.v, t, P);
+        arb_mul(out.dx, f, a.dx, P);
+        arb_mul(out.dy, f, a.dy, P);
+        arb_clear(f);
+        arb_clear(t);
+        return arb_is_finite(out.dx) && arb_is_finite(out.dy);
+    }
+    case NodeKind::Atan2: {
+        if (e.args.size() != 2)
+            return false;
+        AdBox y, x;
+        if (!evalAdArb(*e.args[0], box, y) || !evalAdArb(*e.args[1], box, x))
+            return false;
+        // atan2 is differentiable away from the origin and the branch cut.
+        if (arb_contains_zero(x.v.v) && arb_contains_zero(y.v.v))
+            return false;
+        if (arb_contains_nonpositive(x.v.v) && arb_contains_zero(y.v.v))
+            return false;
+        arb_t r2, t, f;
+        arb_init(r2);
+        arb_init(t);
+        arb_init(f);
+        arb_mul(r2, x.v.v, x.v.v, P);
+        arb_mul(t, y.v.v, y.v.v, P);
+        arb_add(r2, r2, t, P);
+        bool ok = !arb_contains_zero(r2);
+        if (ok) {
+            // ∂θ/∂x = -y/r², ∂θ/∂y = x/r²; chain rule through x, y.
+            arb_mul(t, y.v.v, x.dx, P);
+            arb_mul(f, x.v.v, y.dx, P);
+            arb_sub(t, f, t, P);
+            arb_div(out.dx, t, r2, P);
+            arb_mul(t, y.v.v, x.dy, P);
+            arb_mul(f, x.v.v, y.dy, P);
+            arb_sub(t, f, t, P);
+            arb_div(out.dy, t, r2, P);
+            out.v = evalArith(e, box);
+            ok = out.v.dom == Domain::Full && arb_is_finite(out.dx) &&
+                 arb_is_finite(out.dy);
+        }
+        arb_clear(r2);
+        arb_clear(t);
+        arb_clear(f);
+        return ok;
+    }
+    case NodeKind::SinQ:
+    case NodeKind::CosQ:
+    case NodeKind::SinD:
+    case NodeKind::CosD: {
+        if (e.args.size() != 1)
+            return false;
+        AdBox a;
+        if (!evalAdArb(*e.args[0], box, a))
+            return false;
+        out.v = evalArith(e, box);
+        if (out.v.dom != Domain::Full)
+            return false;
+        // Square/diamond trig are continuous and piecewise linear in the
+        // argument with derivative bounded a.e. by 1, so the Lipschitz bound
+        // gives a rigorous derivative enclosure even where it jumps.
+        arb_t lip, t, nv;
+        arb_init(lip);
+        arb_init(t);
+        arb_init(nv);
+        arb_set_d(lip, 1.0);
+        arb_abs(t, a.dx);
+        arb_mul(t, t, lip, P);
+        arb_neg(nv, t);
+        arb_add(out.dx, nv, t, P);
+        arb_abs(t, a.dy);
+        arb_mul(t, t, lip, P);
+        arb_neg(nv, t);
+        arb_add(out.dy, nv, t, P);
+        arb_clear(nv);
+        arb_clear(t);
+        arb_clear(lip);
+        return arb_is_finite(out.dx) && arb_is_finite(out.dy);
+    }
+    case NodeKind::If: {
+        if (e.args.size() != 3)
+            return false;
+        const Tri c = evalBool(*e.args[0], box);
+        if (c == Tri::True)
+            return evalAdArb(*e.args[1], box, out);
+        if (c == Tri::False)
+            return evalAdArb(*e.args[2], box, out);
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+// D = lhs − rhs on the box, enclosed with the first-order mean-value form.
+static bool meanValueDiff(const Expr &lhs, const Expr &rhs, const Box &box,
+                          Eval &out) {
+    // The AD walk evaluates node values through evalArith on the same box;
+    // pin the cache generation so it does not bump it once per node.
+    struct AdCacheGuard {
+        int savedDepth;
+        explicit AdCacheGuard(int d) : savedDepth(d) { gEvalDepth = std::max(1, d); }
+        ~AdCacheGuard() { gEvalDepth = savedDepth; }
+    } adGuard(gEvalDepth);
+    AdBox a, b;
+    if (!evalAdArb(lhs, box, a) || !evalAdArb(rhs, box, b))
+        return false;
+    const double cx = 0.5 * (box.x0 + box.x1);
+    const double cy = 0.5 * (box.y0 + box.y1);
+    if (!std::isfinite(cx) || !std::isfinite(cy))
+        return false;
+    if (!(cx >= box.x0 && cx <= box.x1 && cy >= box.y0 && cy <= box.y1))
+        return false;
+    const Box centre{cx, cx, cy, cy};
+    Eval ac = evalArithFresh(lhs, centre);
+    Eval bc = evalArithFresh(rhs, centre);
+    if (ac.dom != Domain::Full || bc.dom != Domain::Full)
+        return false;
+    const slong P = gEvalPrec;
+    arb_t dx, dy, rx, ry, t1, t2;
+    arb_init(dx);
+    arb_init(dy);
+    arb_init(rx);
+    arb_init(ry);
+    arb_init(t1);
+    arb_init(t2);
+    arb_sub(dx, a.dx, b.dx, P);
+    arb_sub(dy, a.dy, b.dy, P);
+    // rx = [box.x0 − cx, box.x1 − cx], ry = [box.y0 − cy, box.y1 − cy]
+    arb_set_d(rx, box.x0);
+    arb_set_d(t1, cx);
+    arb_sub(rx, rx, t1, P);
+    arb_set_d(t2, box.x1);
+    arb_sub(t2, t2, t1, P);
+    arb_union(rx, rx, t2, P);
+    arb_set_d(ry, box.y0);
+    arb_set_d(t1, cy);
+    arb_sub(ry, ry, t1, P);
+    arb_set_d(t2, box.y1);
+    arb_sub(t2, t2, t1, P);
+    arb_union(ry, ry, t2, P);
+    arb_sub(out.v, ac.v, bc.v, P);
+    arb_mul(t1, dx, rx, P);
+    arb_add(out.v, out.v, t1, P);
+    arb_mul(t2, dy, ry, P);
+    arb_add(out.v, out.v, t2, P);
+    out.dom = Domain::Full;
+    const bool ok = arb_is_finite(out.v);
+    arb_clear(dx);
+    arb_clear(dy);
+    arb_clear(rx);
+    arb_clear(ry);
+    arb_clear(t1);
+    arb_clear(t2);
+    return ok;
 }
 
 } // namespace
@@ -1910,31 +2763,66 @@ Tri evalBool(const Expr &e, const Box &box) {
             // two exact points that agree prove equality.
             if (arb_is_exact(a.v) && arb_is_exact(b.v) && arb_eq(a.v, b.v))
                 return Tri::True;
-            return Tri::Unknown;
+            break;
         case NodeKind::Ne:
             if (arb_ne(a.v, b.v)) return Tri::True;
             if (arb_is_exact(a.v) && arb_is_exact(b.v) && arb_eq(a.v, b.v))
                 return Tri::False;
-            return Tri::Unknown;
+            break;
         case NodeKind::Lt:
             if (arb_lt(a.v, b.v)) return Tri::True;
             if (arb_ge(a.v, b.v)) return Tri::False;
-            return Tri::Unknown;
+            break;
         case NodeKind::Le:
             if (arb_le(a.v, b.v)) return Tri::True;
             if (arb_gt(a.v, b.v)) return Tri::False;
-            return Tri::Unknown;
+            break;
         case NodeKind::Gt:
             if (arb_gt(a.v, b.v)) return Tri::True;
             if (arb_le(a.v, b.v)) return Tri::False;
-            return Tri::Unknown;
+            break;
         case NodeKind::Ge:
             if (arb_ge(a.v, b.v)) return Tri::True;
             if (arb_lt(a.v, b.v)) return Tri::False;
-            return Tri::Unknown;
+            break;
         default:
-            return Tri::Unknown;
+            break;
         }
+        // First-order mean-value form of lhs − rhs: tighter when a variable
+        // occurs several times and the plain interval evaluation loses the
+        // dependence (sin(x)/x − y near x = 0, sin(x) − x).
+        Eval mv;
+        if (meanValueDiff(*e.args[0], *e.args[1], box, mv)) {
+            switch (e.kind) {
+            case NodeKind::Eq:
+                if (!arb_contains_zero(mv.v)) return Tri::False;
+                if (arb_is_zero(mv.v)) return Tri::True;
+                break;
+            case NodeKind::Ne:
+                if (!arb_contains_zero(mv.v)) return Tri::True;
+                if (arb_is_zero(mv.v)) return Tri::False;
+                break;
+            case NodeKind::Lt:
+                if (arb_is_negative(mv.v)) return Tri::True;
+                if (arb_is_nonnegative(mv.v)) return Tri::False;
+                break;
+            case NodeKind::Le:
+                if (arb_is_nonpositive(mv.v)) return Tri::True;
+                if (arb_is_positive(mv.v)) return Tri::False;
+                break;
+            case NodeKind::Gt:
+                if (arb_is_positive(mv.v)) return Tri::True;
+                if (arb_is_nonpositive(mv.v)) return Tri::False;
+                break;
+            case NodeKind::Ge:
+                if (arb_is_nonnegative(mv.v)) return Tri::True;
+                if (arb_is_negative(mv.v)) return Tri::False;
+                break;
+            default:
+                break;
+            }
+        }
+        return Tri::Unknown;
     }
     default:
         return Tri::Unknown;
@@ -2137,7 +3025,33 @@ bool exprContinuousOnBox(const Expr &e, const Box &box) {
             return false;
         return true;
     }
-    case NodeKind::Mod:
+    case NodeKind::Mod: {
+        if (e.args.size() != 2 ||
+            !exprContinuousOnBox(*e.args[0], box) ||
+            !exprContinuousOnBox(*e.args[1], box))
+            return false;
+        Eval a = evalArith(*e.args[0], box);
+        Eval b = evalArith(*e.args[1], box);
+        if (a.dom != Domain::Full || b.dom != Domain::Full)
+            return false;
+        if (arb_contains_zero(b.v))
+            return false;
+        // mod(a, b) = a - |b| * floor(a / |b|) is continuous on a box where
+        // floor(a / |b|) is a single constant integer, i.e. the quotient
+        // never crosses a multiple of the divisor inside the box.  Without
+        // this, every box containing mod() was rejected as discontinuous and
+        // the IVT could never prove a branch of mod/floor relations.
+        arb_t absb, q;
+        arb_init(absb);
+        arb_init(q);
+        arb_abs(absb, b.v);
+        arb_div(q, a.v, absb, gEvalPrec);
+        arb_floor(q, q, gEvalPrec);
+        const bool constant = arb_is_int(q);
+        arb_clear(q);
+        arb_clear(absb);
+        return constant;
+    }
     case NodeKind::Sinc:
     case NodeKind::MultiInv:
     case NodeKind::Param:

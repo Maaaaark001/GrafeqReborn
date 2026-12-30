@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(GrafeqReborn VERSION 1.0.6 LANGUAGES C CXX)
+project(GrafeqReborn VERSION 1.0.7 LANGUAGES C CXX)
 enable_language(RC)
 
 find_package(Git QUIET)
@@ -250,6 +250,12 @@ gq_embed_runtime(gqcli)
 # Native Win32/GDI front end: no Qt, no external UI framework.
 add_executable(GrafeqReborn WIN32
   native/main.cpp
+  native/app_state.cpp
+  native/app_state.h
+  native/render_jobs.cpp
+  native/documents.cpp
+  native/dialogs.cpp
+  native/main_window.cpp
   native/ui_theme.cpp
   native/ui_theme.h
   native/graph_canvas.cpp
@@ -345,6 +351,23 @@ if(BUILD_TESTING)
   target_compile_options(test_frame_queue PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
   add_test(NAME frame_queue COMMAND $<TARGET_FILE:test_frame_queue>)
 
+  add_executable(test_mini_json tests/test_mini_json.cpp)
+  target_include_directories(test_mini_json PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/native")
+  target_compile_options(test_mini_json PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  add_test(NAME mini_json COMMAND $<TARGET_FILE:test_mini_json>)
+
+  add_executable(test_parallel tests/test_parallel.cpp)
+  target_compile_options(test_parallel PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(test_parallel PRIVATE gqcore)
+  gq_embed_runtime(test_parallel)
+  add_test(NAME parallel COMMAND $<TARGET_FILE:test_parallel>)
+
+  add_executable(test_seed tests/test_seed.cpp)
+  target_compile_options(test_seed PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(test_seed PRIVATE gqcore)
+  gq_embed_runtime(test_seed)
+  add_test(NAME seed COMMAND $<TARGET_FILE:test_seed>)
+
   set(GQ_CLI_TESTS
     check_syntax
     check_multiinv
@@ -369,6 +392,7 @@ if(BUILD_TESTING)
     check_gqs
     check_json
     check_export_errors
+    check_export_alpha
   )
   foreach(t IN LISTS GQ_GUI_TESTS)
     add_test(NAME ${t}

@@ -24,6 +24,10 @@ struct GqsView {
     unsigned char backgroundRed = 255;
     unsigned char backgroundGreen = 255;
     unsigned char backgroundBlue = 255;
+    // JSON blob holding the GUI-only document state (polar scope, display
+    // toggles, exact bounds) that classic GrafEq cannot represent.  It lives
+    // in a view child record with tag 15; other readers ignore it.
+    std::string extraJson;
 };
 
 std::vector<GqsRelation> importGqsFile(const std::string &path,

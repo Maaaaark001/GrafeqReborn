@@ -76,6 +76,29 @@ def main():
         saved = json.loads(out.read_text(encoding='utf-8')) if out.exists() else {}
         check(saved.get('format') == 'gqjson' and saved.get('version') == 1,
               'saved document keeps format gqjson and version 1')
+        check(not list(td.glob('roundtrip.gqjson.tmp.*')),
+              'atomic save leaves no temporary file behind')
+
+        # Per-relation styling (P3-2) travels in the document and an older
+        # document without the keys keeps the defaults.
+        styled = write(td, 'styled.gqjson', doc(relations=[{
+            'expression': 'y = sin(x)', 'color': '#e9484d', 'visible': True,
+            'lineWidth': 3, 'dashed': True, 'opacity': 60}]))
+        styled_out = td / 'styled-out.gqjson'
+        p = run([str(styled), '--save-json', str(styled_out)])
+        s = json.loads(styled_out.read_text(encoding='utf-8')) if styled_out.exists() else {}
+        rel = (s.get('relations') or [{}])[0]
+        check(p.returncode == 0 and rel.get('lineWidth') == 3 and
+              rel.get('dashed') is True and rel.get('opacity') == 60,
+              'relation style round trips (lineWidth, dashed, opacity)')
+        plain = write(td, 'plain.gqjson', doc())
+        plain_out = td / 'plain-out.gqjson'
+        p = run([str(plain), '--save-json', str(plain_out)])
+        s = json.loads(plain_out.read_text(encoding='utf-8')) if plain_out.exists() else {}
+        rel = (s.get('relations') or [{}])[0]
+        check(p.returncode == 0 and rel.get('lineWidth') == 1 and
+              rel.get('dashed') is False and rel.get('opacity') == 100,
+              'a document without style keys keeps the classic look')
         check(view_of(out) == view_of(example) and view_of(example) is not None,
               'round trip keeps the view bounds')
         original = json.loads(example.read_text(encoding='utf-8'))

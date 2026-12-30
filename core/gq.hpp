@@ -82,6 +82,13 @@ struct Relation {
     // relation to be defined.  Empty for relations parsed or otherwise used
     // without that algebraic normalisation.
     std::vector<std::shared_ptr<Expr>> domainPredicates;
+    // The relation's root before the renderer cleared denominators or
+    // hoisted If(cond, value, 0/0) domain guards.  Where every domain
+    // constraint is proven on a box the original form is evaluated instead
+    // of the cleared one: near a pole the cleared residual can be too small
+    // for the interval evaluator to separate from zero (sin(x) - y*x near
+    // x = 0 is x*(1-y) times a tiny factor).
+    std::shared_ptr<Expr> originalRoot;
 };
 
 // An explicit planar parametric curve: x = f(t) and y = g(t), written as a
@@ -120,6 +127,16 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err,
 struct Box {
     double x0 = 0.0, x1 = 0.0;
     double y0 = 0.0, y1 = 0.0;
+};
+
+// ROADMAP P1-6: a leaf of an earlier render, used to seed the next render of
+// the same relation.  The boxes of one frame's leaves partition the view that
+// produced them (a decided-false box may be omitted, because the default
+// verdict of an unmarked pixel is false).  verdict: 0 = proven false on the
+// box, 1 = proven true, 2 = still undecided and refined again.
+struct PrevLeaf {
+    Box box;
+    unsigned char verdict = 2;
 };
 
 // Why refinement stopped.  "99.9 % resolved" on its own cannot tell a user
@@ -179,6 +196,16 @@ struct RenderOptions {
     bool keep_state = false;
     // Optional cooperative cancellation hook used by progressive rendering.
     std::function<bool()> cancelled;
+    // Previous-frame seeding (P1-6).  When `previous_leaves` is non-null and
+    // this view is contained in `previous_view`, the previous leaves clipped
+    // to this view seed the traversal: a proven leaf's verdict transfers to
+    // any sub-box (a proof on a box is a proof on each of its points), and an
+    // undecided leaf is refined again.  Ignored for equality-curve and
+    // supersampled renders, whose verdicts live in other coordinates.
+    const std::vector<PrevLeaf> *previous_leaves = nullptr;
+    Box previous_view{};
+    // Copy the leaves this render ended with into RenderResult::leaves.
+    bool keep_leaves = false;
 };
 
 struct RenderResult {
@@ -201,6 +228,9 @@ struct RenderResult {
     double time_ms = 0.0;
     unsigned long long eval_count = 0;
     std::string type;
+    // Leaves of this render (verdict 0/1/2) for the next frame's seeding.
+    // Filled when opts.keep_leaves is set (and antialias <= 1).
+    std::vector<PrevLeaf> leaves;
 };
 
 typedef bool (*RenderProgressFn)(const RenderResult &result, void *user);
