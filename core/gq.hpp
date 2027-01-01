@@ -254,6 +254,13 @@ Tri evalBool(const Expr &e, const Box &box);
 // Tri::Unknown whenever it cannot prove the verdict (or meets a node it does
 // not handle); a True/False from it is sound and needs no Arb confirmation.
 Tri evalBoolFast(const Expr &e, const Box &box);
+// Evaluate the whole relation (domain predicates included) at one exact
+// rational point.  The coordinates are xn/xd and yn/yd with positive
+// denominators.  Rational arithmetic and gcd/lcm stay exact instead of being
+// rounded to a dyadic interval, which is what lets the renderer prove
+// measure-zero gcd solutions such as y = gcd(x, 1) at x = p/q.
+Tri evalRelationAtExactPoint(const Relation &rel, long long xn, long long xd,
+                             long long yn, long long yd);
 // Sign of `diff` at a single point (a zero-width box) from the same pre-pass.
 // Returns 1 or -1 when the point provably lies on one side of the relation,
 // false when the pre-pass cannot decide: the caller then falls back to Arb,

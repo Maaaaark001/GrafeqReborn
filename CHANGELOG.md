@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.0.8 — 2027-01-01
+
+### Fixed (evaluation)
+
+- **Dense step enumerations evaluate more boxes without crossing
+  discontinuities.**  `evalBool` now has a bounded case split for
+  integer-valued step subexpressions (`floor/ceil/round/...`, `sign`, integer
+  `mod`, `gcd/lcm`): it enumerates the node's possible integer values and
+  proves a comparison false (or true) only when every branch agrees.  Boxes
+  whose x/y range ends exactly on an integer no longer pick up a spurious
+  whole sawtooth period from outward-rounded `arb_floor` (`mod(x,1)` and
+  `floor(x)` over a variable are computed from the exact box endpoints), and
+  `floor(mod(a,k))` with a constant integer `k` is bounded to `0..k-1` instead
+  of `-1..k`.  Parameter-definition equations (`j=...`, `d=...`) are dropped
+  from conjunctions before substitution even when the right-hand side has a
+  partial domain, and the final tree is re-shared after set expansion and
+  negative-base power splitting (EX30 had 54 copies of three distinct `floor`
+  nodes; now 3 objects in 62 unique nodes).  `binary squares` (EX24) at
+  224x224 was a 10 s timeout with 83 true and 49533 uncertain; it now finishes
+  in 9.5 s with 1492 true and 17539 uncertain (stop `sub-pixel limit`), and
+  at 448x448 in 24.6 s with 4030 true and 34344 uncertain instead of timing
+  out.  `bilevel ngograms` (EX30) still times out at 112x112/15 s, though its
+  pixel-grid evaluator now settles 8995 boxes false and 3549 unknown in
+  0.9 s; the remaining cost is leaf refinement.  The 84-example table was not
+  regenerated.
+
+- **Measure-zero rational gcd solutions are found exactly.**  `y = gcd(x,1)`
+  is true only at `x = p/q`, `y = 1/q`, and `gcd(x-y+32,4)` is large only on
+  the lines `x-y+32 = p/q`; dyadic point samples cannot hit them whenever `q`
+  has an odd factor.  A new `evalRelationAtExactPoint` evaluates the relation
+  at an exact fmpq point (rational arithmetic and gcd/lcm stay in fmpq;
+  transcendental parts still use Arb at those coordinates), and the renderer's
+  leaf witness search enumerates small-denominator rational values of each
+  affine gcd argument, samples its level-set line (plus the gcd-value
+  coordinate for `y=gcd(x,k)`/`x=gcd(y,k)`), and marks a pixel only when the
+  relation is proven True at that point.  Relations using gcd bypass the
+  parametric sweep, whose finite x samples would miss the rational points.
+  `y=gcd(x,1)` at 448x448 now renders true=3656, uncertain=0, complete=1
+  (the pre-fix 120x80 probe had true=0); the Strokes-like
+  `gcd(x-y+32,4)` relation at 448x448 renders true=53345, uncertain=0,
+  complete=1 in about 3.2 s.  Only proven rational pixels are painted; GrafEq's
+  thicker strokes include undecided pixels.  `tools/check_rational_gcd.py`
+  grew from 9 to 15 checks and `ctest` (24 tests, including soundness) passes.
+
+- **Unparenthesised trig application matches GrafEq 2.13.** The installed
+  `grafeq.exe` structural window for `Hair.gqs` shows
+  `sin((x*sin y)*sin(x*y)) = cos(sin((sin x*cos y)*(sin y*cos x)))`: a trig
+  application keeps a juxtaposed factor inside its argument even after a
+  parenthesised first term, and `sinx*cosy` is `(sin x)*cos y` (an explicit
+  `*` followed by another trig name ends the argument).  The parser now
+  reproduces that shape; previously `Hair.gqs` parsed as
+  `sin(x*sin y)*sin(x*y) = cos(sin(sin(x*cos y))*sin(y*cos x))`.
+  A new `parse_binding` ctest locks the golden ASTs in.
+
 ## 1.0.7 — 2026-12-28
 
 ### Added

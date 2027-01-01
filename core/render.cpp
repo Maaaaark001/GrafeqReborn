@@ -9,13 +9,17 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <climits>
 #include <condition_variable>
 #include <deque>
 #include <future>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <thread>
+
+#include <flint/fmpq.h>
 
 namespace gq {
 
@@ -34,6 +38,211 @@ bool exprUsesGcd(const Expr *e) {
         if (exprUsesGcd(a.get()))
             return true;
     return false;
+}
+
+void collectGcdExprs(const Expr *e, std::vector<const Expr *> &out) {
+    if (!e)
+        return;
+    if (e->kind == NodeKind::Gcd)
+        out.push_back(e);
+    for (const std::shared_ptr<Expr> &a : e->args)
+        collectGcdExprs(a.get(), out);
+}
+
+// Integer literal (optionally negated), used as the constant argument of
+// gcd(real, k) by the rational witness search.
+bool constIntegerValue(const Expr &e, long long &value) {
+    if (e.kind == NodeKind::Number) {
+        if (!std::isfinite(e.number) || std::floor(e.number) != e.number ||
+            e.number < -1e9 || e.number > 1e9)
+            return false;
+        value = static_cast<long long>(e.number);
+        return true;
+    }
+    if (e.kind == NodeKind::Neg && e.args.size() == 1) {
+        long long inner = 0;
+        if (constIntegerValue(*e.args[0], inner) && inner != LLONG_MIN) {
+            value = -inner;
+            return true;
+        }
+    }
+    return false;
+}
+
+void fmpqSetDouble(fmpq_t out, double d) {
+    if (d == 0.0) {
+        fmpq_zero(out);
+        return;
+    }
+    int exp = 0;
+    const double m = std::frexp(d, &exp);
+    const long long mant = static_cast<long long>(std::ldexp(m, 53));
+    fmpq_set_si(out, mant, 1);
+    const int shift = exp - 53;
+    if (shift >= 0)
+        fmpz_mul_2exp(fmpq_numref(out), fmpq_numref(out), shift);
+    else
+        fmpz_mul_2exp(fmpq_denref(out), fmpq_denref(out), -shift);
+    fmpq_canonicalise(out);
+}
+
+// Affine argument A*x + B*y + C with exact rational coefficients.  Only the
+// arithmetic forms needed to locate the level sets of gcd's real argument are
+// accepted; anything else makes the witness search skip that gcd node.
+bool affineExpr(const Expr &e, fmpq_t a, fmpq_t b, fmpq_t c) {
+    switch (e.kind) {
+    case NodeKind::Number:
+        if (!std::isfinite(e.number))
+            return false;
+        fmpq_zero(a);
+        fmpq_zero(b);
+        fmpqSetDouble(c, e.number);
+        return true;
+    case NodeKind::Var:
+        if (e.var == Var::X) {
+            fmpq_one(a);
+            fmpq_zero(b);
+            fmpq_zero(c);
+            return true;
+        }
+        if (e.var == Var::Y) {
+            fmpq_zero(a);
+            fmpq_one(b);
+            fmpq_zero(c);
+            return true;
+        }
+        return false;
+    case NodeKind::Neg:
+        if (!affineExpr(*e.args[0], a, b, c))
+            return false;
+        fmpq_neg(a, a);
+        fmpq_neg(b, b);
+        fmpq_neg(c, c);
+        return true;
+    case NodeKind::Add:
+    case NodeKind::Sub: {
+        fmpq_t a2, b2, c2;
+        fmpq_init(a2);
+        fmpq_init(b2);
+        fmpq_init(c2);
+        bool ok = affineExpr(*e.args[0], a, b, c) &&
+                  affineExpr(*e.args[1], a2, b2, c2);
+        if (ok) {
+            if (e.kind == NodeKind::Add) {
+                fmpq_add(a, a, a2);
+                fmpq_add(b, b, b2);
+                fmpq_add(c, c, c2);
+            } else {
+                fmpq_sub(a, a, a2);
+                fmpq_sub(b, b, b2);
+                fmpq_sub(c, c, c2);
+            }
+        }
+        fmpq_clear(a2);
+        fmpq_clear(b2);
+        fmpq_clear(c2);
+        return ok;
+    }
+    case NodeKind::Mul: {
+        fmpq_t a2, b2, c2;
+        fmpq_init(a2);
+        fmpq_init(b2);
+        fmpq_init(c2);
+        bool ok = affineExpr(*e.args[0], a, b, c) &&
+                  affineExpr(*e.args[1], a2, b2, c2);
+        if (ok) {
+            const bool c1 = fmpq_is_zero(a) && fmpq_is_zero(b);
+            const bool c2is = fmpq_is_zero(a2) && fmpq_is_zero(b2);
+            if (c1) {
+                fmpq_mul(a, a2, c);
+                fmpq_mul(b, b2, c);
+                fmpq_mul(c, c2, c);
+            } else if (c2is) {
+                fmpq_mul(a, a, c2);
+                fmpq_mul(b, b, c2);
+                fmpq_mul(c, c, c2);
+            } else {
+                ok = false;
+            }
+        }
+        fmpq_clear(a2);
+        fmpq_clear(b2);
+        fmpq_clear(c2);
+        return ok;
+    }
+    case NodeKind::Div: {
+        fmpq_t a2, b2, c2;
+        fmpq_init(a2);
+        fmpq_init(b2);
+        fmpq_init(c2);
+        bool ok = affineExpr(*e.args[0], a, b, c) &&
+                  affineExpr(*e.args[1], a2, b2, c2);
+        if (ok && fmpq_is_zero(a2) && fmpq_is_zero(b2) && !fmpq_is_zero(c2)) {
+            fmpq_div(a, a, c2);
+            fmpq_div(b, b, c2);
+            fmpq_div(c, c, c2);
+        } else {
+            ok = false;
+        }
+        fmpq_clear(a2);
+        fmpq_clear(b2);
+        fmpq_clear(c2);
+        return ok;
+    }
+    default:
+        return false;
+    }
+}
+
+bool fmpqFitsSmall(fmpq_t q) {
+    if (!fmpz_fits_si(fmpq_numref(q)) || !fmpz_fits_si(fmpq_denref(q)))
+        return false;
+    const long long n = fmpz_get_si(fmpq_numref(q));
+    const long long d = fmpz_get_si(fmpq_denref(q));
+    return std::llabs(n) <= 1000000 && d <= 1000000;
+}
+
+bool fmpqToLL(fmpq_t q, long long &n, long long &d) {
+    if (!fmpz_fits_si(fmpq_numref(q)) || !fmpz_fits_si(fmpq_denref(q)))
+        return false;
+    n = static_cast<long long>(fmpz_get_si(fmpq_numref(q)));
+    d = static_cast<long long>(fmpz_get_si(fmpq_denref(q)));
+    return d > 0;
+}
+
+bool fmpqInBox(fmpq_t x, fmpq_t y, const Box &b) {
+    fmpq_t t;
+    fmpq_init(t);
+    auto cmp = [&](fmpq_t q, double v) {
+        fmpqSetDouble(t, v);
+        return fmpq_cmp(q, t);
+    };
+    const bool ok = cmp(x, b.x0) >= 0 && cmp(x, b.x1) <= 0 &&
+                    cmp(y, b.y0) >= 0 && cmp(y, b.y1) <= 0;
+    fmpq_clear(t);
+    return ok;
+}
+
+// A rational with denominator 2^20 near a fraction of [lo, hi].  Small
+// denominators keep the exact fmpq coordinates convertible to the int64 API.
+bool dyadicSample(double lo, double hi, double frac, long long &num,
+                  long long &den) {
+    constexpr long long kDen = 1LL << 20;
+    if (!(lo <= hi))
+        return false;
+    const double loN = std::ceil(lo * double(kDen) - 1e-9);
+    const double hiN = std::floor(hi * double(kDen) + 1e-9);
+    if (!(loN <= hiN) || std::abs(loN) > 1e12 || std::abs(hiN) > 1e12)
+        return false;
+    long long n = static_cast<long long>(
+        std::llround((lo + frac * (hi - lo)) * double(kDen)));
+    if (n < static_cast<long long>(loN))
+        n = static_cast<long long>(loN);
+    if (n > static_cast<long long>(hiN))
+        n = static_cast<long long>(hiN);
+    num = n;
+    den = kDen;
+    return true;
 }
 
 // Conservative outward conversion of an Arb ball to double endpoints.  Used
@@ -1534,6 +1743,261 @@ struct Renderer {
         return false;
     }
 
+    // A relation that uses gcd() can be true on a measure-zero set of
+    // rational arguments: y = gcd(x, 1) holds only at rational x = p/q with
+    // y = 1/q, and gcd(x-y+32, 4) is large only on the lines
+    // x-y+32 = p/q.  Dyadic point samples miss those points whenever q has an
+    // odd factor, so a leaf that no sample or ray witness decided gets an
+    // explicit small-denominator rational search.  This is a witness finder
+    // only: any returned point was evaluated exactly inside this box, so a
+    // True verdict is sound; not finding one never proves the box empty.
+    bool gcdRationalWitness(const Box &b, double &wx, double &wy) {
+        if (!usesGcd || !rel.root)
+            return false;
+        std::vector<const Expr *> gcds;
+        collectGcdExprs(rel.root.get(), gcds);
+        if (gcds.empty())
+            return false;
+        // y = gcd(x, k) (or x = gcd(y, k)): the target variable's range
+        // filters out gcd results that cannot occur in this leaf, keeping
+        // the denominator loop cheap.
+        int targetVar = -1;
+        const Expr *rootGcd = nullptr;
+        if (rel.root->kind == NodeKind::Eq && rel.root->args.size() == 2) {
+            const Expr *l = rel.root->args[0].get();
+            const Expr *r = rel.root->args[1].get();
+            if (l && l->kind == NodeKind::Gcd && r &&
+                r->kind == NodeKind::Var &&
+                (r->var == Var::X || r->var == Var::Y)) {
+                rootGcd = l;
+                targetVar = r->var == Var::X ? 0 : 1;
+            } else if (r && r->kind == NodeKind::Gcd && l &&
+                       l->kind == NodeKind::Var &&
+                       (l->var == Var::X || l->var == Var::Y)) {
+                rootGcd = r;
+                targetVar = l->var == Var::X ? 0 : 1;
+            }
+        }
+        const double tLo = targetVar == 0 ? b.x0 : b.y0;
+        const double tHi = targetVar == 0 ? b.x1 : b.y1;
+        const bool equalityRoot = rel.root->kind == NodeKind::Eq;
+        // Inequality solutions are stripes at rational gcd arguments; the
+        // small denominators carry the visible structure and a larger cap
+        // only multiplies the witness work.
+        long long qcap = 16;
+        if (equalityRoot) {
+            const double res = std::min(dx, dy);
+            qcap = static_cast<long long>(
+                       std::ceil(1.0 / std::max(res, 1e-9))) + 8;
+            if (qcap < 32)
+                qcap = 32;
+            if (qcap > 1024)
+                qcap = 1024;
+            if (targetVar < 0)
+                qcap = std::min<long long>(qcap, 64);
+        }
+        int attempts = 0;
+        const int maxAttempts = 1600;
+        bool found = false;
+        for (const Expr *g : gcds) {
+            if (found || attempts >= maxAttempts)
+                break;
+            if (!g || g->args.size() != 2)
+                continue;
+            long long k0 = 0, k1 = 0;
+            const bool i0 = constIntegerValue(*g->args[0], k0);
+            const bool i1 = constIntegerValue(*g->args[1], k1);
+            if (i0 == i1)
+                continue;
+            const Expr *realExpr = i0 ? g->args[1].get() : g->args[0].get();
+            long long k = i0 ? k0 : k1;
+            if (k < 0)
+                k = -k;
+            if (k == 0 || k > 256)
+                continue;
+            fmpq_t A, B, C;
+            fmpq_init(A);
+            fmpq_init(B);
+            fmpq_init(C);
+            if (!affineExpr(*realExpr, A, B, C)) {
+                fmpq_clear(A);
+                fmpq_clear(B);
+                fmpq_clear(C);
+                continue;
+            }
+            if (!fmpqFitsSmall(A) || !fmpqFitsSmall(B) ||
+                !fmpqFitsSmall(C)) {
+                fmpq_clear(A);
+                fmpq_clear(B);
+                fmpq_clear(C);
+                continue;
+            }
+            const double a = fmpq_get_d(A);
+            const double bb = fmpq_get_d(B);
+            const double c = fmpq_get_d(C);
+            const double e00 = a * b.x0 + bb * b.y0 + c;
+            const double e01 = a * b.x0 + bb * b.y1 + c;
+            const double e10 = a * b.x1 + bb * b.y0 + c;
+            const double e11 = a * b.x1 + bb * b.y1 + c;
+            const double eLo = std::min({e00, e01, e10, e11});
+            const double eHi = std::max({e00, e01, e10, e11});
+            const bool filterThis = (g == rootGcd) && targetVar >= 0;
+            fmpq_t v, gq, xq, yq, t1, t2;
+            fmpq_init(v);
+            fmpq_init(gq);
+            fmpq_init(xq);
+            fmpq_init(yq);
+            fmpq_init(t1);
+            fmpq_init(t2);
+            auto tryPoint = [&](fmpq_t x, fmpq_t y) -> bool {
+                if (attempts >= maxAttempts)
+                    return false;
+                if (!fmpqInBox(x, y, b))
+                    return false;
+                long long xn = 0, xd = 1, yn = 0, yd = 1;
+                if (!fmpqToLL(x, xn, xd) || !fmpqToLL(y, yn, yd))
+                    return false;
+                ++attempts;
+                if (evalRelationAtExactPoint(rel, xn, xd, yn, yd) != Tri::True)
+                    return false;
+                wx = fmpq_get_d(x);
+                wy = fmpq_get_d(y);
+                return true;
+            };
+            for (long long q = 1;
+                 q <= qcap && !found && attempts < maxAttempts; ++q) {
+                const double p0d = std::ceil(eLo * double(q) - 1e-9);
+                const double p1d = std::floor(eHi * double(q) + 1e-9);
+                if (!std::isfinite(p0d) || !std::isfinite(p1d) ||
+                    std::abs(p0d) > 1e9 || std::abs(p1d) > 1e9)
+                    break;
+                long long p0 = static_cast<long long>(p0d);
+                long long p1 = static_cast<long long>(p1d);
+                if (p1 - p0 > 4096)
+                    p1 = p0 + 4096; // only for absurdly wide boxes
+                for (long long p = p0;
+                     p <= p1 && !found && attempts < maxAttempts; ++p) {
+                    if (std::gcd(std::llabs(p), q) != 1)
+                        continue;
+                    fmpq_set_si(v, p, static_cast<ulong>(q));
+                    fmpq_canonicalise(v);
+                    const long long d = std::gcd(std::llabs(p), k);
+                    fmpq_set_si(gq, d, static_cast<ulong>(q));
+                    fmpq_canonicalise(gq);
+                    if (filterThis) {
+                        fmpqSetDouble(t1, tLo);
+                        fmpqSetDouble(t2, tHi);
+                        if (fmpq_cmp(gq, t1) < 0 || fmpq_cmp(gq, t2) > 0)
+                            continue;
+                    }
+                    const bool vert = fmpq_is_zero(B);
+                    const bool horiz = fmpq_is_zero(A);
+                    if (vert && horiz)
+                        continue;
+                    if (vert) {
+                        // x = (v - C) / A; y is free along the line.
+                        fmpq_sub(t1, v, C);
+                        fmpq_div(xq, t1, A);
+                        if (equalityRoot && tryPoint(xq, gq)) {
+                            found = true;
+                            break;
+                        }
+                        for (int si = 0; si < (equalityRoot ? 3 : 1); ++si) {
+                            const double frac =
+                                equalityRoot ? (si == 0 ? 0.25
+                                               : si == 1 ? 0.5 : 0.75)
+                                             : 0.5;
+                            long long n = 0, dd = 0;
+                            if (!dyadicSample(b.y0, b.y1, frac, n, dd))
+                                continue;
+                            fmpq_set_si(yq, n, static_cast<ulong>(dd));
+                            fmpq_canonicalise(yq);
+                            if (tryPoint(xq, yq)) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    } else if (horiz) {
+                        fmpq_sub(t1, v, C);
+                        fmpq_div(yq, t1, B);
+                        if (equalityRoot && tryPoint(gq, yq)) {
+                            found = true;
+                            break;
+                        }
+                        for (int si = 0; si < (equalityRoot ? 3 : 1); ++si) {
+                            const double frac =
+                                equalityRoot ? (si == 0 ? 0.25
+                                               : si == 1 ? 0.5 : 0.75)
+                                             : 0.5;
+                            long long n = 0, dd = 0;
+                            if (!dyadicSample(b.x0, b.x1, frac, n, dd))
+                                continue;
+                            fmpq_set_si(xq, n, static_cast<ulong>(dd));
+                            fmpq_canonicalise(xq);
+                            if (tryPoint(xq, yq)) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        const double vd = fmpq_get_d(v);
+                        const double xa = (vd - c - bb * b.y0) / a;
+                        const double xb = (vd - c - bb * b.y1) / a;
+                        const double xl = std::max(b.x0, std::min(xa, xb));
+                        const double xh = std::min(b.x1, std::max(xa, xb));
+                        if (xl <= xh) {
+                            for (int si = 0; si < (equalityRoot ? 3 : 1); ++si) {
+                            const double frac =
+                                equalityRoot ? (si == 0 ? 0.25
+                                               : si == 1 ? 0.5 : 0.75)
+                                             : 0.5;
+                                long long n = 0, dd = 0;
+                                if (!dyadicSample(xl, xh, frac, n, dd))
+                                    continue;
+                                fmpq_set_si(xq, n, static_cast<ulong>(dd));
+                                fmpq_canonicalise(xq);
+                                fmpq_mul(t1, A, xq);
+                                fmpq_sub(t2, v, C);
+                                fmpq_sub(t2, t2, t1);
+                                fmpq_div(yq, t2, B);
+                                if (tryPoint(xq, yq)) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (equalityRoot && !found) {
+                            fmpq_mul(t1, B, gq);
+                            fmpq_sub(t2, v, C);
+                            fmpq_sub(t2, t2, t1);
+                            fmpq_div(xq, t2, A);
+                            if (tryPoint(xq, gq))
+                                found = true;
+                        }
+                        if (equalityRoot && !found) {
+                            fmpq_mul(t1, A, gq);
+                            fmpq_sub(t2, v, C);
+                            fmpq_sub(t2, t2, t1);
+                            fmpq_div(yq, t2, B);
+                            if (tryPoint(gq, yq))
+                                found = true;
+                        }
+                    }
+                }
+            }
+            fmpq_clear(v);
+            fmpq_clear(gq);
+            fmpq_clear(xq);
+            fmpq_clear(yq);
+            fmpq_clear(t1);
+            fmpq_clear(t2);
+            fmpq_clear(A);
+            fmpq_clear(B);
+            fmpq_clear(C);
+        }
+        return found;
+    }
+
     // sampleLeaf reports whether a point in the box satisfies the relation.
     // `wx`/`wy` receive that point when the verdict came from a point
     // sample (finite coordinates); the IVT branch proves existence without
@@ -1638,6 +2102,8 @@ struct Renderer {
                             markCenterPixel(ib, found);
                     } else if (rayWitness(ib, wx, wy)) {
                         combineState(size_t(y) * size_t(w) + size_t(x), found);
+                    } else if (gcdRationalWitness(ib, wx, wy)) {
+                        combineState(size_t(y) * size_t(w) + size_t(x), found);
                     } else if (undecided) {
                         combineState(size_t(y) * size_t(w) + size_t(x), 2);
                     } else if (hasEqConjunct) {
@@ -1676,6 +2142,10 @@ struct Renderer {
             return;
         }
         if (rayWitness(b, wx, wy)) {
+            markPixelAt(wx, wy, found);
+            return;
+        }
+        if (gcdRationalWitness(b, wx, wy)) {
             markPixelAt(wx, wy, found);
             return;
         }
@@ -2173,7 +2643,8 @@ struct Renderer {
                     bool undecided = false;
                     double wx = 0.0, wy = 0.0;
                     if (sampleLeafEscalated(cell, undecided, wx, wy) ||
-                        rayWitness(cell, wx, wy)) {
+                        rayWitness(cell, wx, wy) ||
+                        gcdRationalWitness(cell, wx, wy)) {
                         if (curveUncertain)
                             uncPix.push_back(LeafPixel{x, y});
                         else
@@ -3229,7 +3700,13 @@ bool renderCore(const Relation &relIn, const RenderOptions &opts, RenderResult &
     // conjunction before the 2-D quadtree sees an unbound parameter, which it
     // can only classify as uncertain.
     ParametricCurve parametric;
-    if (extractParametricCurve(rel, parametric)) {
+    // A gcd relation is defined on rational points only in the places that
+    // matter here (measure-zero rays/lines), and the parametric sweep samples
+    // finitely many x values, so it would miss them.  Leave every relation
+    // calling gcd() to the quadtree renderer, whose leaf witness search
+    // handles the rational solutions.
+    if (!exprUsesGcd(rel.root.get()) &&
+        extractParametricCurve(rel, parametric)) {
         ParametricRenderer renderer(parametric, opts);
         renderer.run(out, nullptr, nullptr);
         return true;
@@ -3402,7 +3879,8 @@ bool renderRelationProgressive(const Relation &rel, const RenderOptions &opts,
         use = &normalized;
     }
     ParametricCurve parametric;
-    if (extractParametricCurve(*use, parametric)) {
+    if (!exprUsesGcd(use->root.get()) &&
+        extractParametricCurve(*use, parametric)) {
         ParametricRenderer renderer(parametric, opts);
         renderer.run(out, progress, user);
         return true;

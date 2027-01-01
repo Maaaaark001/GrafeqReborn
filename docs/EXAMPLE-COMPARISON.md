@@ -114,12 +114,44 @@ Compared all 84 .gqs files in C:/Program Files (x86)/Pedagoguery Software/GrafEq
 
 ## Remaining differences
 
-- Dense enumerations with mod/floor/gcd still leave uncertain areas or time out in Reborn (EX24, EX30).
-- EX6 / EX53 need rational gcd witnesses: the real gcd of rationals is 1/q for x=p/q, so the solution set is measure-zero and the leaf prover currently treats every gcd box as empty when the samples miss.
-- EX61 Hair: Reborn and GrafEq disagree on the parsed meaning of `sin(x*siny)(sinx*y)=cossin(sinx*cosy)(siny*cosx)`; sampled original ink points evaluate false under Reborn's parse. Unresolved.
+- Dense enumerations with mod/floor/gcd improved but are not complete. EX24 `binary squares.gqs` now finishes at 448x448 in 24.6 s (true=4030, uncertain=34344, stop `sub-pixel limit`) instead of the 30 s timeout; at 224x224 it finishes in 9.5 s (true=1492, uncertain=17539) against the previous 10 s timeout/49533 uncertain. The remaining uncertain pixels are ring and discontinuity leaves. EX30 `bilevel ngograms.gqs` still times out at 112x112/15 s even after its definition tautologies and duplicate floor trees were removed; its pixel-grid evaluator settles 8995 false / 3549 unknown boxes in 0.9 s, so the remaining cost is leaf refinement.
+- EX6 / EX53 rational gcd witnesses are now implemented (exact fmpq point evaluation plus small-denominator level-set witness search), so they no longer render empty. What remains is display semantics: Reborn paints only rasterized/proven rational points and one-pixel lines, while GrafEq's captures include thick strokes made of undecided pixels; the 84-example table was not regenerated in this round.
 - EX11/23/26/30/40/58/71 have stored x/y aspect different from the view geom; GrafEq displays with Preserve Aspect Ratio, the comparison harness maps the stored range directly, so these are harness口径 differences.
 - The original draws axes/ticks/labels inside the canvas; the Reborn CLI renders relations only.
 - GrafEq draws pixels it could not decide (poles, unresolved regions) in the relation colour (for example the pole lines x=3.001 and y=3.001 in EX14), and its timed-out captures leave uncertain pixels; the comparison counts those as ink, so some "mismatch" rows are GrafEq's unproven pixels rather than missing curves in Reborn.
+
+## 2027-01-01 本轮修复
+
+- **EX24/EX30 密集 step 枚举的结构性改进。** `evalBool` 增加有界的整数 step
+  分支：对 `floor/sign/整数 mod/gcd/lcm` 枚举可能的整数值，全部分支一致才判
+  False/True。变量上的 `floor` 与 `mod(x,k)` 改用精确盒端点计算，消除了
+  `arb_floor` 向外取整造成的虚假锯齿周期；`floor(mod(a,k))` 限定为
+  `0..k-1`。参数定义等式在代换前从合取式中删除（即使右端是部分定义域），
+  并在集合展开/负底幂拆分后重新共享子树（EX30 的 3 类 floor 由 54 个对象
+  降为 3 个，整树 657→62 个唯一节点）。结果：EX24 在 448×448 由 30 s 超时
+  变为 24.6 s 完成（true=4030、uncertain=34344，`sub-pixel limit`），
+  224×224 由 10 s 超时（83 true/49533 uncertain）变为 9.5 s
+  （1492 true/17539 uncertain）。EX30 在 112×112/15 s 仍超时，但像素网格
+  求值 0.9 s 内已给出 8995 false / 3549 unknown / 0 true，剩余时间花在叶
+  结点细分与取样上。本轮未重跑 84 例对照表。
+- **EX6 / EX53 的测度零 gcd 有理见证点已实现。** 新增
+  `evalRelationAtExactPoint`：在精确 fmpq 点上求值，有理算术与 gcd/lcm 不再
+  退化成 Arb 的区间壳（超越函数仍在同一精确坐标上用 Arb 求值）。渲染器的叶结点
+  见证搜索按小分母枚举仿射 gcd 实参的有理值，在对应水平集直线上取样
+  （`y=gcd(x,k)` / `x=gcd(y,k)` 还会直接尝试 gcd 结果坐标），只有在该点精确判为
+  True 时才涂黑；含 gcd 的关系跳过参数化扫描，因为其有限 x 采样会漏掉有理点。
+  实测：`y=gcd(x,1)` 448×448 为 true=3656、uncertain=0、complete=1
+  （修复前 120×80 探针 true=0）；Strokes 型 `gcd(x-y+32,4)` 关系 448×448
+  为 true=53345、uncertain=0、complete=1、约 3.2 s。原版 84885 ink 中含
+  未判定像素，本实现只画已证明的有理点/一像素线。`tools/check_rational_gcd.py`
+  从 9 项扩到 15 项，ctest 24/24（含 soundness）通过；本轮未重跑 84 例对照表。
+- **EX61 Hair：解析已与原版 2.13 对齐。** 用 GrafEq 2.13 的 structural window
+  实测原版把 `sin(x*siny)(sinx*y)=cossin(sinx*cosy)(siny*cosx)` 解析为
+  `sin((x*sin y)*sin(x*y)) = cos(sin((sin x*cos y)*(sin y*cos x)))`
+  （括号后的并列因子仍留在函数实参内；显式 `*` 后跟另一个三角函数名则结束实参，
+  例如 `sinx*cosy=(sin x)*cos y`、`sin(x)*y=(sin x)*y`）。`core/parser.cpp`
+  已按此规则修正，`tests/test_parse_binding.cpp` 固化了这些 AST。
+  原报告所说的"原版墨点在新解析下为假"来自旧解析，需要重新对照像素。
 
 ## 2026-12-31 本轮修复（已提交）
 

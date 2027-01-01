@@ -1049,6 +1049,13 @@ bool isTrigFunctionName(const std::string &lowerName) {
         "sin", "cos", "tan", "cot", "sec", "csc",
         "sinq", "cosq", "tanq", "cscq", "secq", "cotq",
         "sind", "cosd", "tand", "cscd", "secd", "cotd",
+        "sinh", "cosh", "tanh", "csch", "sech", "coth",
+        "asin", "acos", "atan", "arcsin", "arccos", "arctan",
+        "arccsc", "arcsec", "arccot",
+        "asinh", "acosh", "atanh", "arcsinh", "arccosh", "arctanh",
+        "arccsch", "arcsech", "arccoth",
+        "arcsinq", "arccosq", "arctanq", "arccscq", "arcsecq", "arccotq",
+        "arcsind", "arccosd", "arctand", "arccscd", "arcsecd", "arccotd",
     };
     for (const char *n : names)
         if (lowerName == n) return true;
@@ -1160,6 +1167,14 @@ public:
             collectDefinitions(*root, definitions);
             if (!definitions.empty()) {
                 std::set<std::string> active;
+                // The equations that define parameters are not constraints:
+                // after substitution they compare a value with itself.  Drop
+                // them from conjunctions before the tautology pass, which
+                // otherwise keeps them whenever the defining expression has a
+                // partial domain (atan2 at its origin, a gcd of rationals in
+                // dense enumerations) and makes every box containing that
+                // point permanently undecided.
+                root = dropDefinitionConjuncts(root, definitions);
                 root = substituteParams(root, definitions, active);
             }
             // Parameter definitions such as A=cos(x) become tautologies after
@@ -1764,6 +1779,15 @@ private:
     std::shared_ptr<Expr> parseFunctionArgument() {
         auto result = parseUnary();
         for (;;) {
+            // A multiplication written in front of another trig application
+            // ends the unparenthesised argument: sinx*cosy is (sin x)*cos y,
+            // while sinx*y is sin(x*y) and sinx/2 is sin(x/2).  GrafEq 2.13's
+            // structural window confirms this for the Hair example.
+            if (peek().type == TokType::Op &&
+                (peek().text == "*" || peek().text == "/") &&
+                peek(1).type == TokType::Ident &&
+                isTrigFunctionName(lower(peek(1).text)))
+                break;
             if (matchOp("*")) {
                 result = makeBinary(NodeKind::Mul, result, parseUnary());
                 checkHeight(result);
@@ -1859,6 +1883,23 @@ private:
                 args.size() == 1 && absorbsFollowingPower(kind) &&
                 matchOp("^")) {
                 args[0] = makeBinary(NodeKind::Pow, args[0], parseUnary());
+            }
+            // GrafEq's trig application keeps a juxtaposed factor inside the
+            // argument even when the first term was parenthesised:
+            // sin(A)(B) is sin(A*B), and sin(x)y is sin(x*y).  An explicit
+            // "*" and a following trig name are outside instead: sin(x)*y is
+            // (sin x)*y.  The structural window of GrafEq 2.13 shows both
+            // forms for the Hair example.
+            if (args.size() == 1 && isTrigFunctionName(name)) {
+                auto merged = args[0];
+                while (startsImplicit()) {
+                    if (peek().type == TokType::Ident &&
+                        isTrigFunctionName(lower(peek().text)))
+                        break;
+                    merged = makeBinary(NodeKind::Mul, merged, parsePower());
+                    checkHeight(merged);
+                }
+                args[0] = merged;
             }
             if (makeMulti) {
                 auto e = makeNode(NodeKind::MultiInv);
@@ -2385,6 +2426,63 @@ private:
             if (a) collectDefinitions(*a, defs);
     }
 
+    bool isDefinitionEquation(
+        const Expr &e,
+        const std::map<std::string, std::shared_ptr<Expr>> &defs) const {
+        if (e.kind != NodeKind::Eq || e.args.size() != 2 || !e.args[0] ||
+            !e.args[1])
+            return false;
+        auto matches = [&](const std::shared_ptr<Expr> &lhs,
+                           const std::shared_ptr<Expr> &rhs) {
+            if (!lhs || lhs->kind != NodeKind::Param)
+                return false;
+            auto it = defs.find(lhs->paramName);
+            return it != defs.end() && it->second == rhs;
+        };
+        return matches(e.args[0], e.args[1]) ||
+               matches(e.args[1], e.args[0]);
+    }
+
+    std::shared_ptr<Expr> dropDefinitionConjuncts(
+        const std::shared_ptr<Expr> &e,
+        const std::map<std::string, std::shared_ptr<Expr>> &defs) {
+        if (!e)
+            return e;
+        if (e->kind == NodeKind::And) {
+            std::vector<std::shared_ptr<Expr>> kept;
+            for (const auto &a : e->args) {
+                if (!a)
+                    continue;
+                if (isDefinitionEquation(*a, defs))
+                    continue;
+                kept.push_back(dropDefinitionConjuncts(a, defs));
+            }
+            if (kept.empty())
+                return makeNode(NodeKind::True);
+            if (kept.size() == 1)
+                return kept[0];
+            auto copy = std::make_shared<Expr>(*e);
+            copy->args = std::move(kept);
+            updateHeight(*copy);
+            return copy;
+        }
+        bool changed = false;
+        std::vector<std::shared_ptr<Expr>> args;
+        args.reserve(e->args.size());
+        for (const auto &a : e->args) {
+            std::shared_ptr<Expr> n = a ? dropDefinitionConjuncts(a, defs) : a;
+            if (n != a)
+                changed = true;
+            args.push_back(n);
+        }
+        if (!changed)
+            return e;
+        auto copy = std::make_shared<Expr>(*e);
+        copy->args = std::move(args);
+        updateHeight(*copy);
+        return copy;
+    }
+
     std::shared_ptr<Expr> substituteParams(
         const std::shared_ptr<Expr> &e,
         const std::map<std::string, std::shared_ptr<Expr>> &defs,
@@ -2523,6 +2621,40 @@ std::vector<std::shared_ptr<Expr>> expandSetBranches(const std::shared_ptr<Expr>
 // Declared here, defined with the parametric helpers below.
 std::shared_ptr<Expr> splitNegativeBasePowers(const std::shared_ptr<Expr> &root);
 
+// expandSetBranches() and splitNegativeBasePowers() copy the parsed tree after
+// Parser::parse() has already shared identical subtrees, which leaves several
+// byte-identical copies with different addresses.  The evaluator's share
+// cache, and the step case-split (which overrides one node by address), rely
+// on those copies being one object: re-share and renumber the final tree.
+std::shared_ptr<Expr> finalizeParsedTree(const std::shared_ptr<Expr> &root) {
+    if (!root)
+        return root;
+    {
+        std::set<const Expr *> seen;
+        std::vector<Expr *> stack{root.get()};
+        while (!stack.empty()) {
+            Expr *n = stack.back();
+            stack.pop_back();
+            if (!seen.insert(n).second)
+                continue;
+            n->shareId = -1;
+            for (const auto &a : n->args)
+                if (a)
+                    stack.push_back(a.get());
+        }
+    }
+    std::map<ShareKey, std::shared_ptr<Expr>> pool;
+    std::shared_ptr<Expr> shared = shareSubtrees(root, pool);
+    std::map<const Expr *, int> visits;
+    std::vector<Expr *> order;
+    assignSharedIds(*shared, visits, order);
+    int slot = 0;
+    for (const auto &kv : visits)
+        if (kv.second >= 2)
+            const_cast<Expr *>(kv.first)->shareId = slot++;
+    return shared;
+}
+
 } // namespace
 
 bool parseRelation(const std::string &source, Relation &out, ParseError &err,
@@ -2556,7 +2688,7 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err,
             combined = combined ? makeBinary(NodeKind::Or, combined, part.root)
                                 : part.root;
         }
-        out.root = splitNegativeBasePowers(combined);
+        out.root = finalizeParsedTree(splitNegativeBasePowers(combined));
         return true;
     }
     if (plusMinus > 6) {
@@ -2564,7 +2696,10 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err,
         for (std::size_t p = 0; (p = variant.find("+/-", p)) != std::string::npos;)
             variant.replace(p, 3, "+");
         Parser parser(variant, mode);
-        return parser.parse(out, err);
+        if (!parser.parse(out, err))
+            return false;
+        out.root = finalizeParsedTree(out.root);
+        return true;
     }
     Parser parser(source, mode);
     if (!parser.parse(out, err))
@@ -2578,13 +2713,13 @@ bool parseRelation(const std::string &source, Relation &out, ParseError &err,
         return true;
     }
     if (branches.size() == 1) {
-        out.root = splitNegativeBasePowers(branches[0]);
+        out.root = finalizeParsedTree(splitNegativeBasePowers(branches[0]));
         return true;
     }
     std::shared_ptr<Expr> combined = branches[0];
     for (std::size_t i = 1; i < branches.size(); ++i)
         combined = makeBinary(NodeKind::Or, combined, branches[i]);
-    out.root = splitNegativeBasePowers(combined);
+    out.root = finalizeParsedTree(splitNegativeBasePowers(combined));
     return true;
 }
 

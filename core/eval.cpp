@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <set>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -17,6 +18,12 @@ namespace gq {
 
 namespace {
 thread_local slong gEvalPrec = kPrec;
+// Case split of an integer-valued step subexpression inside one comparison.
+// When set, evalArith() returns this constant for exactly that node: used by
+// evalBool() to prove a box impossible (or entirely true) by enumerating the
+// finitely many values a floor/mod/gcd/sign node can take in the box.
+thread_local const Expr *gSplitTarget = nullptr;
+thread_local long long gSplitValue = 0;
 }
 
 void setEvalPrecision(slong bits) {
@@ -234,6 +241,37 @@ bool isIntegerNumber(const Expr &e, double *value) {
     if (value)
         *value = e.number;
     return true;
+}
+
+// floor(x / b) for a finite double x and a positive integer b, computed
+// exactly.  std::floor(x / b) rounds the quotient first and can return b one
+// too small when x/b lands exactly on an integer whose double quotient was
+// rounded down; for a mod()/floor() discontinuity that error becomes a whole
+// extra sawtooth period in the interval hull.
+long long floorDivDouble(double x, long long b) {
+    if (x == 0.0)
+        return 0;
+    int e = 0;
+    const double m = std::frexp(x, &e);
+    const long long mant = std::llround(m * 9007199254740992.0);
+    const int shift = e - 53;
+    const __int128 bb = static_cast<__int128>(b);
+    __int128 q = 0;
+    if (shift >= 0) {
+        const __int128 num = static_cast<__int128>(mant) << shift;
+        q = num / bb;
+        if (num < 0 && num % bb != 0)
+            --q;
+    } else if (-shift > 62) {
+        q = mant < 0 ? -1 : 0;
+    } else {
+        const __int128 den = bb << (-shift);
+        const __int128 num = static_cast<__int128>(mant);
+        q = num / den;
+        if (num < 0 && num % den != 0)
+            --q;
+    }
+    return static_cast<long long>(q);
 }
 
 // True when every value the expression can take on any box is an integer:
@@ -779,9 +817,289 @@ static bool factorialHull(const arb_t in, arb_t out) {
     return ok;
 }
 
+// ---- exact rational points for measure-zero witness evaluation ----------
+//
+// A gcd of rational arguments is exact, but at a non-dyadic rational point
+// (1/3, say) an Arb ball is not exact, so the interval gcd code can only
+// return the hull [0, d/q] and an equality such as y = gcd(x, 1) never
+// becomes True.  The renderer's witness search therefore evaluates the
+// whole relation at an exact fmpq point: pure rational arithmetic and
+// gcd/lcm use fmpq, and anything transcendental still goes through Arb at
+// the exact coordinates.  The state is per-thread because render workers
+// evaluate boxes concurrently.
+namespace {
+
+struct ExactPointState {
+    bool active = false;
+    fmpq_t x, y;
+    ExactPointState() {
+        fmpq_init(x);
+        fmpq_init(y);
+    }
+    ~ExactPointState() {
+        fmpq_clear(x);
+        fmpq_clear(y);
+    }
+};
+
+ExactPointState &exactPointState() {
+    thread_local ExactPointState state;
+    return state;
+}
+
+// Exact fmpq of a finite double: d = mant * 2^exp with mant an integer.
+void fmpqSetDouble(fmpq_t out, double d) {
+    if (d == 0.0) {
+        fmpq_zero(out);
+        return;
+    }
+    int exp = 0;
+    const double m = std::frexp(d, &exp);
+    const long long mant = static_cast<long long>(std::ldexp(m, 53));
+    fmpq_set_si(out, mant, 1);
+    const int shift = exp - 53;
+    if (shift >= 0)
+        fmpz_mul_2exp(fmpq_numref(out), fmpq_numref(out), shift);
+    else
+        fmpz_mul_2exp(fmpq_denref(out), fmpq_denref(out), -shift);
+    fmpq_canonicalise(out);
+}
+
+bool evalExactRational(const Expr &e, fmpq_t out) {
+    const ExactPointState &pt = exactPointState();
+    switch (e.kind) {
+    case NodeKind::Number:
+        if (!std::isfinite(e.number))
+            return false;
+        fmpqSetDouble(out, e.number);
+        return true;
+    case NodeKind::Var:
+        if (!pt.active)
+            return false;
+        if (e.var == Var::X) {
+            fmpq_set(out, pt.x);
+            return true;
+        }
+        if (e.var == Var::Y) {
+            fmpq_set(out, pt.y);
+            return true;
+        }
+        return false;
+    case NodeKind::Neg:
+        if (!evalExactRational(*e.args[0], out))
+            return false;
+        fmpq_neg(out, out);
+        return true;
+    case NodeKind::Abs:
+        if (!evalExactRational(*e.args[0], out))
+            return false;
+        if (fmpq_sgn(out) < 0)
+            fmpq_neg(out, out);
+        return true;
+    case NodeKind::Sign: {
+        fmpq_t a;
+        fmpq_init(a);
+        bool ok = evalExactRational(*e.args[0], a);
+        if (ok) {
+            const int s = fmpq_sgn(a);
+            fmpq_set_si(out, s, 1);
+        }
+        fmpq_clear(a);
+        return ok;
+    }
+    case NodeKind::Add:
+    case NodeKind::Sub:
+    case NodeKind::Mul:
+    case NodeKind::Div: {
+        fmpq_t a, b;
+        fmpq_init(a);
+        fmpq_init(b);
+        bool ok = evalExactRational(*e.args[0], a) &&
+                  evalExactRational(*e.args[1], b);
+        if (ok) {
+            if (e.kind == NodeKind::Add)
+                fmpq_add(out, a, b);
+            else if (e.kind == NodeKind::Sub)
+                fmpq_sub(out, a, b);
+            else if (e.kind == NodeKind::Mul)
+                fmpq_mul(out, a, b);
+            else if (fmpq_is_zero(b))
+                ok = false;
+            else
+                fmpq_div(out, a, b);
+        }
+        fmpq_clear(a);
+        fmpq_clear(b);
+        return ok;
+    }
+    case NodeKind::Pow: {
+        fmpq_t a, b;
+        fmpq_init(a);
+        fmpq_init(b);
+        bool ok = evalExactRational(*e.args[0], a) &&
+                  evalExactRational(*e.args[1], b);
+        if (ok) {
+            if (!fmpz_is_one(fmpq_denref(b)) ||
+                !fmpz_fits_si(fmpq_numref(b))) {
+                ok = false;
+            } else {
+                const slong ex = fmpz_get_si(fmpq_numref(b));
+                if (ex > 4096 || ex < -4096) {
+                    ok = false;
+                } else if (ex >= 0) {
+                    fmpq_pow_si(out, a, ex);
+                } else if (fmpq_is_zero(a)) {
+                    ok = false;
+                } else {
+                    fmpq_t inv;
+                    fmpq_init(inv);
+                    fmpq_pow_si(inv, a, -ex);
+                    fmpq_inv(out, inv);
+                    fmpq_clear(inv);
+                }
+            }
+        }
+        fmpq_clear(a);
+        fmpq_clear(b);
+        return ok;
+    }
+    case NodeKind::Gcd:
+    case NodeKind::Lcm: {
+        if (e.args.size() != 2)
+            return false;
+        fmpq_t a, b, g;
+        fmpq_init(a);
+        fmpq_init(b);
+        fmpq_init(g);
+        bool ok = evalExactRational(*e.args[0], a) &&
+                  evalExactRational(*e.args[1], b);
+        if (ok) {
+            fmpq_gcd(g, a, b);
+            if (e.kind == NodeKind::Gcd) {
+                fmpq_set(out, g);
+            } else if (fmpq_is_zero(g)) {
+                ok = false;
+            } else {
+                fmpq_mul(out, a, b);
+                fmpq_div(out, out, g);
+            }
+        }
+        fmpq_clear(a);
+        fmpq_clear(b);
+        fmpq_clear(g);
+        return ok;
+    }
+    default:
+        return false;
+    }
+}
+
+// Decide a predicate whose comparisons are exact rational arithmetic.
+// `decided` is false when some comparison needs transcendental/high-precision
+// arithmetic; the caller then runs the Arb path at the same exact point.
+Tri evalBoolExact(const Expr &e, bool &decided) {
+    decided = false;
+    switch (e.kind) {
+    case NodeKind::True:
+        decided = true;
+        return Tri::True;
+    case NodeKind::False:
+        decided = true;
+        return Tri::False;
+    case NodeKind::Not: {
+        bool d = false;
+        const Tri t = evalBoolExact(*e.args[0], d);
+        if (!d)
+            return Tri::Unknown;
+        decided = true;
+        if (t == Tri::True)
+            return Tri::False;
+        if (t == Tri::False)
+            return Tri::True;
+        return Tri::Unknown;
+    }
+    case NodeKind::And: {
+        bool all = true;
+        for (const auto &a : e.args) {
+            bool d = false;
+            const Tri t = evalBoolExact(*a, d);
+            if (d && t == Tri::False) {
+                decided = true;
+                return Tri::False;
+            }
+            if (!d || t != Tri::True)
+                all = false;
+        }
+        if (all) {
+            decided = true;
+            return Tri::True;
+        }
+        return Tri::Unknown;
+    }
+    case NodeKind::Or: {
+        bool all = true;
+        for (const auto &a : e.args) {
+            bool d = false;
+            const Tri t = evalBoolExact(*a, d);
+            if (d && t == Tri::True) {
+                decided = true;
+                return Tri::True;
+            }
+            if (!d || t != Tri::False)
+                all = false;
+        }
+        if (all) {
+            decided = true;
+            return Tri::False;
+        }
+        return Tri::Unknown;
+    }
+    case NodeKind::Eq:
+    case NodeKind::Ne:
+    case NodeKind::Lt:
+    case NodeKind::Le:
+    case NodeKind::Gt:
+    case NodeKind::Ge: {
+        if (e.args.size() != 2)
+            return Tri::Unknown;
+        fmpq_t a, b;
+        fmpq_init(a);
+        fmpq_init(b);
+        bool ok = evalExactRational(*e.args[0], a) &&
+                  evalExactRational(*e.args[1], b);
+        Tri result = Tri::Unknown;
+        if (ok) {
+            const int c = fmpq_cmp(a, b);
+            switch (e.kind) {
+            case NodeKind::Eq: result = c == 0 ? Tri::True : Tri::False; break;
+            case NodeKind::Ne: result = c != 0 ? Tri::True : Tri::False; break;
+            case NodeKind::Lt: result = c < 0 ? Tri::True : Tri::False; break;
+            case NodeKind::Le: result = c <= 0 ? Tri::True : Tri::False; break;
+            case NodeKind::Gt: result = c > 0 ? Tri::True : Tri::False; break;
+            case NodeKind::Ge: result = c >= 0 ? Tri::True : Tri::False; break;
+            default: break;
+            }
+            decided = true;
+        }
+        fmpq_clear(a);
+        fmpq_clear(b);
+        return result;
+    }
+    default:
+        return Tri::Unknown;
+    }
+}
+
+} // namespace
+
 static Eval evalArithImpl(const Expr &e, const Box &box);
 
 Eval evalArith(const Expr &e, const Box &box) {
+    if (gSplitTarget && &e == gSplitTarget) {
+        Eval out;
+        arb_set_d(out.v, static_cast<double>(gSplitValue));
+        return out;
+    }
     if (gEvalDepth == 0) {
         // A new box: every cached value is stale.
         if (++gGeneration == 0) {
@@ -833,6 +1151,38 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
     }
     case NodeKind::Var: {
         Eval out;
+        const ExactPointState &ep = exactPointState();
+        if (ep.active) {
+            if (e.var == Var::X) {
+                arb_set_fmpq(out.v, ep.x, gEvalPrec);
+                return out;
+            }
+            if (e.var == Var::Y) {
+                arb_set_fmpq(out.v, ep.y, gEvalPrec);
+                return out;
+            }
+            if (e.var == Var::R || e.var == Var::Theta) {
+                arb_t ax, ay;
+                arb_init(ax);
+                arb_init(ay);
+                arb_set_fmpq(ax, ep.x, gEvalPrec);
+                arb_set_fmpq(ay, ep.y, gEvalPrec);
+                if (e.var == Var::R) {
+                    arb_hypot(out.v, ax, ay, gEvalPrec);
+                } else if (arb_contains_zero(ax) && arb_contains_zero(ay) &&
+                           arb_is_zero(ax) && arb_is_zero(ay)) {
+                    arb_zero(out.v);
+                    out.dom = Domain::Partial;
+                } else {
+                    arb_atan2(out.v, ay, ax, gEvalPrec);
+                    if (!arb_is_finite(out.v))
+                        out.dom = Domain::Partial;
+                }
+                arb_clear(ax);
+                arb_clear(ay);
+                return out;
+            }
+        }
         if (e.var == Var::X) {
             setInterval(out, box.x0, box.x1);
             return out;
@@ -1117,6 +1467,42 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
     }
     case NodeKind::Floor: case NodeKind::Ceil: case NodeKind::Round:
     case NodeKind::RoundDown: case NodeKind::Trunc: {
+        if (e.args[0] && e.args[0]->kind == NodeKind::Var &&
+            (e.args[0]->var == Var::X || e.args[0]->var == Var::Y)) {
+            const bool isX = e.args[0]->var == Var::X;
+            const double lo = isX ? box.x0 : box.y0;
+            const double hi = isX ? box.x1 : box.y1;
+            double flo = 0.0, fhi = 0.0;
+            switch (e.kind) {
+            case NodeKind::Floor:
+                flo = std::floor(lo);
+                fhi = std::floor(hi);
+                break;
+            case NodeKind::Ceil:
+                flo = std::ceil(lo);
+                fhi = std::ceil(hi);
+                break;
+            case NodeKind::Round:
+                flo = std::floor(lo + 0.5);
+                fhi = std::floor(hi + 0.5);
+                break;
+            case NodeKind::RoundDown:
+                flo = std::ceil(lo - 0.5);
+                fhi = std::ceil(hi - 0.5);
+                break;
+            default:
+                flo = std::trunc(lo);
+                fhi = std::trunc(hi);
+                break;
+            }
+            if (std::isfinite(flo) && std::isfinite(fhi) &&
+                std::fabs(flo) < 1e12 && std::fabs(fhi) < 1e12) {
+                Eval out;
+                setInterval(out, flo, fhi);
+                out.dom = Domain::Full;
+                return out;
+            }
+        }
         Eval a = evalArith(*e.args[0], box);
         if (a.dom == Domain::Empty) return makeEmpty();
         Eval out; out.dom = a.dom;
@@ -1186,6 +1572,40 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
     case NodeKind::MaxN:
         return evalOrderStatistic(e, box, true);
     case NodeKind::Mod: {
+        if (e.args.size() == 2 && e.args[0] &&
+            e.args[0]->kind == NodeKind::Var &&
+            (e.args[0]->var == Var::X || e.args[0]->var == Var::Y) &&
+            e.args[1] && e.args[1]->kind == NodeKind::Number) {
+            const double rawB = e.args[1]->number;
+            if (std::isfinite(rawB) && rawB == std::floor(rawB) &&
+                std::fabs(rawB) >= 1.0 && std::fabs(rawB) <= 1e6) {
+                const bool isX = e.args[0]->var == Var::X;
+                const double lo = isX ? box.x0 : box.y0;
+                const double hi = isX ? box.x1 : box.y1;
+                const double b = std::fabs(rawB);
+                const long long bInt = static_cast<long long>(b);
+                const long long qlo = floorDivDouble(lo, bInt);
+                const long long qhi = floorDivDouble(hi, bInt);
+                Eval out;
+                if (qlo == qhi) {
+                    double m0 = lo - static_cast<double>(qlo) * b;
+                    double m1 = hi - static_cast<double>(qhi) * b;
+                    for (int i = 0; i < 4; ++i) {
+                        m0 = std::nextafter(
+                            m0, -std::numeric_limits<double>::infinity());
+                        m1 = std::nextafter(
+                            m1, std::numeric_limits<double>::infinity());
+                    }
+                    m0 = std::max(0.0, std::min(b, m0));
+                    m1 = std::max(0.0, std::min(b, m1));
+                    setInterval(out, m0, m1);
+                } else {
+                    setInterval(out, 0.0, b);
+                }
+                out.dom = Domain::Full;
+                return out;
+            }
+        }
         Eval a = evalArith(*e.args[0], box);
         Eval b = evalArith(*e.args[1], box);
         if (a.dom == Domain::Empty || b.dom == Domain::Empty)
@@ -1430,6 +1850,45 @@ static Eval evalArithImpl(const Expr &e, const Box &box) {
     case NodeKind::Lcm: {
         if (e.args.size() < 2)
             return makePartial();
+        // At an exact rational witness point the gcd/lcm of rational
+        // arguments is a rational.  Compute it with fmpq before the interval
+        // path, whose [0, d/q] hull can never prove a measure-zero equality.
+        if (e.args.size() == 2 && exactPointState().active) {
+            fmpq_t q0, q1, g, prod, lcmv;
+            fmpq_init(q0);
+            fmpq_init(q1);
+            fmpq_init(g);
+            fmpq_init(prod);
+            fmpq_init(lcmv);
+            bool ok = evalExactRational(*e.args[0], q0) &&
+                      evalExactRational(*e.args[1], q1);
+            if (ok) {
+                fmpq_gcd(g, q0, q1);
+                Eval out;
+                if (e.kind == NodeKind::Gcd) {
+                    arb_set_fmpq(out.v, g, gEvalPrec);
+                } else if (!fmpq_is_zero(g)) {
+                    fmpq_mul(prod, q0, q1);
+                    fmpq_div(lcmv, prod, g);
+                    arb_set_fmpq(out.v, lcmv, gEvalPrec);
+                } else {
+                    ok = false;
+                }
+                fmpq_clear(q0);
+                fmpq_clear(q1);
+                fmpq_clear(g);
+                fmpq_clear(prod);
+                fmpq_clear(lcmv);
+                if (ok)
+                    return out;
+            } else {
+                fmpq_clear(q0);
+                fmpq_clear(q1);
+                fmpq_clear(g);
+                fmpq_clear(prod);
+                fmpq_clear(lcmv);
+            }
+        }
         std::vector<Eval> vals;
         vals.reserve(e.args.size());
         for (const auto &arg : e.args) {
@@ -1960,6 +2419,14 @@ static Eval evalArithFresh(const Expr &e, const Box &box) {
 // kind is not differentiated (the caller then falls back to the plain form).
 static bool evalAdArb(const Expr &e, const Box &box, AdBox &out) {
     const slong P = gEvalPrec;
+    if (gSplitTarget && &e == gSplitTarget) {
+        out.v = evalArith(e, box);
+        if (out.v.dom != Domain::Full)
+            return false;
+        arb_zero(out.dx);
+        arb_zero(out.dy);
+        return true;
+    }
     switch (e.kind) {
     case NodeKind::Number:
     case NodeKind::Pi:
@@ -2683,38 +3150,221 @@ bool exprStructurallyEqual(const Expr &a, const Expr &b) {
     return structurallyEqual(a, b);
 }
 
+static Tri evalBoolImpl(const Expr &e, const Box &box, int splitDepth,
+                        int &budget);
+
+namespace {
+
+constexpr int kSplitMaxBranches = 8;
+constexpr int kSplitMaxDepth = 4;
+constexpr int kSplitBudget = 64;
+
+struct SplitCandidate {
+    const Expr *node = nullptr;
+    long long kmin = 0;
+    long long kmax = 0;
+};
+
+// Integer values an integer-valued expression can take on this box, widened
+// to a superset.  A superset is all a False/True proof needs: if every branch
+// in the superset settles the comparison the same way, so does the actual
+// value at every point of the box.
+bool integerRangeOfStep(const Expr &e, const Box &box, long long &kmin,
+                        long long &kmax) {
+    // floor(mod(a, k)) for a positive integer constant k is always one of
+    // 0..k-1.  The generic ball evaluation of mod() can overshoot just below
+    // zero or up to k through outward rounding, which would add a whole
+    // spurious branch at each end (and at x = -10 exactly in binary squares).
+    if (e.kind == NodeKind::Floor && e.args.size() == 1 && e.args[0] &&
+        e.args[0]->kind == NodeKind::Mod && e.args[0]->args.size() == 2 &&
+        e.args[0]->args[1] && e.args[0]->args[1]->kind == NodeKind::Number) {
+        const double b = std::fabs(e.args[0]->args[1]->number);
+        if (std::isfinite(b) && b == std::floor(b) && b >= 1.0 &&
+            b <= 1e6) {
+            const Eval v = evalArith(e, box);
+            if (v.dom != Domain::Full)
+                return false;
+            kmin = 0;
+            kmax = static_cast<long long>(b) - 1;
+            return true;
+        }
+    }
+    if (!isIntegerValued(e))
+        return false;
+    const Eval v = evalArith(e, box);
+    if (v.dom != Domain::Full)
+        return false;
+    arf_t lo, hi;
+    arf_init(lo);
+    arf_init(hi);
+    arb_get_lbound_arf(lo, v.v, 64);
+    arb_get_ubound_arf(hi, v.v, 64);
+    const double dlo = arf_get_d(lo, ARF_RND_FLOOR);
+    const double dhi = arf_get_d(hi, ARF_RND_CEIL);
+    arf_clear(lo);
+    arf_clear(hi);
+    if (!std::isfinite(dlo) || !std::isfinite(dhi) || dlo < -1e6 ||
+        dhi > 1e6)
+        return false;
+    kmin = static_cast<long long>(std::ceil(dlo));
+    kmax = static_cast<long long>(std::floor(dhi));
+    return kmin <= kmax;
+}
+
+void collectSplitCandidates(const Expr &e, const Box &box,
+                            std::vector<SplitCandidate> &out,
+                            std::set<const Expr *> &seen) {
+    switch (e.kind) {
+    case NodeKind::Floor:
+    case NodeKind::Ceil:
+    case NodeKind::Round:
+    case NodeKind::RoundDown:
+    case NodeKind::Trunc:
+    case NodeKind::Sign:
+    case NodeKind::Gcd:
+    case NodeKind::Lcm:
+    case NodeKind::Mod: {
+        if (seen.insert(&e).second) {
+            long long lo = 0, hi = 0;
+            if (integerRangeOfStep(e, box, lo, hi) && hi > lo &&
+                hi - lo + 1 <= kSplitMaxBranches)
+                out.push_back({&e, lo, hi});
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    for (const auto &a : e.args)
+        if (a)
+            collectSplitCandidates(*a, box, out, seen);
+}
+
+// Replace the chosen step node by each value it can take and re-evaluate the
+// comparison.  All branches false proves the box empty; all branches true
+// proves it filled.  A mixed or Undecided branch gives no proof.
+bool evalComparisonSplit(const Expr &e, const Box &box, int splitDepth,
+                         int &budget, Tri &result) {
+    if (splitDepth <= 0 || budget <= 0 || e.args.size() != 2)
+        return false;
+    std::vector<SplitCandidate> cand;
+    std::set<const Expr *> seen;
+    collectSplitCandidates(*e.args[0], box, cand, seen);
+    collectSplitCandidates(*e.args[1], box, cand, seen);
+    if (cand.empty())
+        return false;
+    std::sort(cand.begin(), cand.end(),
+              [](const SplitCandidate &a, const SplitCandidate &b) {
+                  // Split the inner-most step that selects the branch first:
+                  // floor/ceil values decide mod/gcd/sign operands, while a
+                  // gcd whose arguments still vary has a wide, mostly
+                  // unattainable hull (e.g. gcd(0, m) when m >= 1).
+                  auto rank = [](NodeKind k) {
+                      switch (k) {
+                      case NodeKind::Floor:
+                      case NodeKind::Ceil:
+                      case NodeKind::Round:
+                      case NodeKind::RoundDown:
+                      case NodeKind::Trunc:
+                          return 0;
+                      case NodeKind::Sign:
+                          return 1;
+                      case NodeKind::Mod:
+                          return 2;
+                      case NodeKind::Gcd:
+                      case NodeKind::Lcm:
+                          return 3;
+                      default:
+                          return 4;
+                      }
+                  };
+                  const int ra = rank(a.node->kind);
+                  const int rb = rank(b.node->kind);
+                  if (ra != rb)
+                      return ra < rb;
+                  const long long ca = a.kmax - a.kmin;
+                  const long long cb = b.kmax - b.kmin;
+                  if (ca != cb)
+                      return ca < cb;
+                  return a.node < b.node;
+              });
+    const SplitCandidate c = cand.front();
+    const Expr *savedTarget = gSplitTarget;
+    const long long savedValue = gSplitValue;
+    bool allTrue = true, allFalse = true, aborted = false;
+    for (long long k = c.kmin; k <= c.kmax; ++k) {
+        if (budget <= 0) {
+            aborted = true;
+            break;
+        }
+        gSplitTarget = c.node;
+        gSplitValue = k;
+        --budget;
+        const Tri r = evalBoolImpl(e, box, splitDepth - 1, budget);
+        if (r == Tri::Unknown) {
+            aborted = true;
+            break;
+        }
+        if (r != Tri::True)
+            allTrue = false;
+        if (r != Tri::False)
+            allFalse = false;
+    }
+    gSplitTarget = savedTarget;
+    gSplitValue = savedValue;
+    if (!aborted && allTrue) {
+        result = Tri::True;
+        return true;
+    }
+    if (!aborted && allFalse) {
+        result = Tri::False;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 Tri evalBool(const Expr &e, const Box &box) {
+    int budget = kSplitBudget;
+    return evalBoolImpl(e, box, kSplitMaxDepth, budget);
+}
+
+static Tri evalBoolImpl(const Expr &e, const Box &box, int splitDepth,
+                        int &budget) {
     switch (e.kind) {
     case NodeKind::True: return Tri::True;
     case NodeKind::False: return Tri::False;
     case NodeKind::Not: {
-        const Tri a = evalBool(*e.args[0], box);
+        const Tri a = evalBoolImpl(*e.args[0], box, splitDepth, budget);
         if (a == Tri::True) return Tri::False;
         if (a == Tri::False) return Tri::True;
         return Tri::Unknown;
     }
     case NodeKind::And: {
-        const Tri a = evalBool(*e.args[0], box);
+        const Tri a = evalBoolImpl(*e.args[0], box, splitDepth, budget);
         if (a == Tri::False) return Tri::False;
-        const Tri b = evalBool(*e.args[1], box);
+        const Tri b = evalBoolImpl(*e.args[1], box, splitDepth, budget);
         if (b == Tri::False) return Tri::False;
         if (a == Tri::True && b == Tri::True) return Tri::True;
         return Tri::Unknown;
     }
     case NodeKind::Or: {
-        const Tri a = evalBool(*e.args[0], box);
+        const Tri a = evalBoolImpl(*e.args[0], box, splitDepth, budget);
         if (a == Tri::True) return Tri::True;
-        const Tri b = evalBool(*e.args[1], box);
+        const Tri b = evalBoolImpl(*e.args[1], box, splitDepth, budget);
         if (b == Tri::True) return Tri::True;
         if (a == Tri::False && b == Tri::False) return Tri::False;
         return Tri::Unknown;
     }
     case NodeKind::If: {
-        const Tri cond = evalBool(*e.args[0], box);
-        if (cond == Tri::True) return evalBool(*e.args[1], box);
-        if (cond == Tri::False) return evalBool(*e.args[2], box);
-        const Tri a = evalBool(*e.args[1], box);
-        const Tri b = evalBool(*e.args[2], box);
+        const Tri cond = evalBoolImpl(*e.args[0], box, splitDepth, budget);
+        if (cond == Tri::True)
+            return evalBoolImpl(*e.args[1], box, splitDepth, budget);
+        if (cond == Tri::False)
+            return evalBoolImpl(*e.args[2], box, splitDepth, budget);
+        const Tri a = evalBoolImpl(*e.args[1], box, splitDepth, budget);
+        const Tri b = evalBoolImpl(*e.args[2], box, splitDepth, budget);
         if (a == Tri::True && b == Tri::True) return Tri::True;
         if (a == Tri::False && b == Tri::False) return Tri::False;
         return Tri::Unknown;
@@ -2822,11 +3472,63 @@ Tri evalBool(const Expr &e, const Box &box) {
                 break;
             }
         }
+        Tri splitResult = Tri::Unknown;
+        if (evalComparisonSplit(e, box, splitDepth, budget, splitResult))
+            return splitResult;
         return Tri::Unknown;
     }
     default:
         return Tri::Unknown;
     }
+}
+
+Tri evalRelationAtExactPoint(const Relation &rel, long long xn, long long xd,
+                             long long yn, long long yd) {
+    if (xd == 0 || yd == 0)
+        return Tri::Unknown;
+    if (xd < 0) {
+        xn = -xn;
+        xd = -xd;
+    }
+    if (yd < 0) {
+        yn = -yn;
+        yd = -yd;
+    }
+    ExactPointState &pt = exactPointState();
+    fmpq_set_si(pt.x, xn, static_cast<ulong>(xd));
+    fmpq_set_si(pt.y, yn, static_cast<ulong>(yd));
+    fmpq_canonicalise(pt.x);
+    fmpq_canonicalise(pt.y);
+    pt.active = true;
+    struct Guard {
+        ExactPointState *state;
+        ~Guard() { state->active = false; }
+    } guard{&pt};
+    Box box;
+    const double px = fmpq_get_d(pt.x);
+    const double py = fmpq_get_d(pt.y);
+    box.x0 = box.x1 = px;
+    box.y0 = box.y1 = py;
+    bool domainAll = true;
+    for (const auto &p : rel.domainPredicates) {
+        bool decided = false;
+        Tri d = evalBoolExact(*p, decided);
+        if (!decided)
+            d = evalBool(*p, box);
+        if (d == Tri::False)
+            return Tri::False;
+        if (d != Tri::True)
+            domainAll = false;
+    }
+    const Expr &root =
+        (domainAll && rel.originalRoot) ? *rel.originalRoot : *rel.root;
+    bool decided = false;
+    Tri t = evalBoolExact(root, decided);
+    if (!decided)
+        t = evalBool(root, box);
+    if (t == Tri::True && !domainAll)
+        return Tri::Unknown;
+    return t;
 }
 
 bool exprContinuous(const Expr &e) {

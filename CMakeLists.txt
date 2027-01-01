@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(GrafeqReborn VERSION 1.0.7 LANGUAGES C CXX)
+project(GrafeqReborn VERSION 1.0.8 LANGUAGES C CXX)
 enable_language(RC)
 
 find_package(Git QUIET)
@@ -367,6 +367,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_seed PRIVATE gqcore)
   gq_embed_runtime(test_seed)
   add_test(NAME seed COMMAND $<TARGET_FILE:test_seed>)
+
+  add_executable(test_parse_binding tests/test_parse_binding.cpp)
+  target_compile_options(test_parse_binding PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(test_parse_binding PRIVATE gqcore)
+  gq_embed_runtime(test_parse_binding)
+  add_test(NAME parse_binding COMMAND $<TARGET_FILE:test_parse_binding>)
 
   set(GQ_CLI_TESTS
     check_syntax
